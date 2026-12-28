@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="missed_call_accessibility_desc">Optional: automatically taps Send once when AI Call CRM opens WhatsApp to reply to a missed call. Never sends on unrelated chats.</string>
+</resources>
