@@ -21,6 +21,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : FlutterActivity() {
 
@@ -38,6 +39,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
+        // Ensure screenshots and screen recording are always allowed
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         handleIncomingIntent(intent)
     }
 
@@ -93,6 +96,11 @@ class MainActivity : FlutterActivity() {
                     CrmConfigStore.saveConfig(this, args)
                     result.success(true)
                 }
+                "saveLeadCache" -> {
+                    val jsonStr = call.arguments as? String ?: "{}"
+                    CrmConfigStore.saveLeadCacheJson(this, jsonStr)
+                    result.success(true)
+                }
                 "checkAndRequestOverlayPermission" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
                         try {
@@ -137,14 +145,6 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
-                "openNotificationListenerSettings" -> {
-                    try {
-                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        result.success(true)
-                    } catch (_: Exception) {
-                        result.success(false)
-                    }
-                }
                 "openAccessibilitySettings" -> {
                     try {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -183,7 +183,6 @@ class MainActivity : FlutterActivity() {
                     val batteryUnrestricted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
                         (pm?.isIgnoringBatteryOptimizations(packageName) == true)
                     val folderUri = CrmConfigStore.getRecordingFolderUri(this)
-                    val notifListenerEnabled = isNotificationListenerEnabled()
                     result.success(
                         mapOf(
                             "phone" to phoneGranted,
@@ -191,7 +190,6 @@ class MainActivity : FlutterActivity() {
                             "battery" to batteryUnrestricted,
                             "recordingFolder" to folderUri.isNotBlank(),
                             "recordingFolderUri" to folderUri,
-                            "notificationListener" to notifListenerEnabled,
                             "accessibilityEnabled" to isAccessibilityServiceEnabled(),
                             "trackingEnabled" to CrmConfigStore.isTrackingEnabled(this)
                         )
@@ -226,6 +224,31 @@ class MainActivity : FlutterActivity() {
                     CrmConfigStore.setPendingUploads(this, JSONArray())
                     result.success(true)
                 }
+                "showTestPopup" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                        result.error("NO_OVERLAY", "Enable Display Over Other Apps first", null)
+                        return@setMethodCallHandler
+                    }
+                    val sampleLead = JSONObject()
+                        .put("id", "")
+                        .put("lead_code", "DEMO")
+                        .put("name", "Sample Client")
+                        .put("company", "Demo Preview")
+                        .put("phone", "+91 98765 43210")
+                        .put("stage", "Negotiation")
+                        .put("deal_value", 45000)
+                        .put("sentiment", "Hot")
+                        .put("urgency", "High")
+                        .put("last_promise", "Shared quote \u20B945,000 for review")
+                        .put("last_summary", "Local preview card only — nothing saved to database.")
+                    val showIntent = Intent(this, CallOverlayService::class.java).apply {
+                        action = CallOverlayService.ACTION_SHOW
+                        putExtra(CallOverlayService.EXTRA_PHONE, "+91 98765 43210")
+                        putExtra(CallOverlayService.EXTRA_LEAD_JSON, sampleLead.toString())
+                    }
+                    ContextCompat.startForegroundService(this, showIntent)
+                    result.success(true)
+                }
                 "consumeInitialSharedText" -> {
                     val t = initialSharedText
                     initialSharedText = null
@@ -245,12 +268,6 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-    }
-
-    private fun isNotificationListenerEnabled(): Boolean {
-        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
-        val cn = ComponentName(this, WhatsAppCallListenerService::class.java)
-        return flat.contains(cn.flattenToString()) || flat.contains(cn.flattenToShortString())
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {

@@ -1,11 +1,10 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:permission_handler/permission_handler.dart';
-import 'package:record/record.dart';
 import '../models/crm_models.dart';
 import '../services/api_service.dart';
+import '../services/meeting_reminder_service.dart';
 import '../theme/app_theme.dart';
+import '../utils/error_messages.dart';
+import '../utils/smooth_route.dart';
 import 'lead_detail_screen.dart';
 
 class PipelineScreen extends StatefulWidget {
@@ -15,7 +14,8 @@ class PipelineScreen extends StatefulWidget {
   State<PipelineScreen> createState() => PipelineScreenState();
 }
 
-class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObserver {
+class PipelineScreenState extends State<PipelineScreen>
+    with WidgetsBindingObserver {
   DashboardStats? _stats;
   List<LeadModel> _leads = [];
   bool _loading = true;
@@ -23,16 +23,19 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
   String _selectedStage = 'All';
   final _searchCtrl = TextEditingController();
 
-  // Walk-in Voice Note recorder
-  final _recorder = AudioRecorder();
-  bool _isRecording = false;
-  DateTime? _recordStartedAt;
-
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ApiService.instance.dataVersion.addListener(_onExternalDataChange);
     _hydrateFromCacheThenRefresh();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      MeetingReminderService.instance.requestPermissionIfNeeded();
+    });
+  }
+
+  void _onExternalDataChange() {
+    if (mounted) refreshAll();
   }
 
   Future<void> _hydrateFromCacheThenRefresh() async {
@@ -50,9 +53,9 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
 
   @override
   void dispose() {
+    ApiService.instance.dataVersion.removeListener(_onExternalDataChange);
     WidgetsBinding.instance.removeObserver(this);
     _searchCtrl.dispose();
-    _recorder.dispose();
     super.dispose();
   }
 
@@ -64,9 +67,9 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
   }
 
   Future<void> refreshAll() async {
-    setState(() {
-      _error = null;
-    });
+    if (mounted) {
+      setState(() => _error = null);
+    }
     try {
       final results = await Future.wait([
         ApiService.instance.getDashboardStats(),
@@ -85,163 +88,76 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = e.toString().replaceFirst('Exception: ', '');
+          _error = friendlyErrorMessage(e);
           _loading = false;
         });
       }
     }
   }
 
-  Future<void> _toggleVoiceNote() async {
-    if (_isRecording) {
-      final path = await _recorder.stop();
-      final duration = _recordStartedAt != null
-          ? DateTime.now().difference(_recordStartedAt!).inSeconds
-          : 0;
-      setState(() {
-        _isRecording = false;
-        _recordStartedAt = null;
-      });
-      if (path == null || !mounted) return;
-      _promptAttachVoiceNote(File(path), duration);
-    } else {
-      final micStatus = await Permission.microphone.request();
-      if (!micStatus.isGranted) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Microphone permission required for voice notes')),
-          );
-        }
-        return;
-      }
-      final dir = await getTemporaryDirectory();
-      final filePath =
-          '${dir.path}/voice_note_${DateTime.now().millisecondsSinceEpoch}.m4a';
-      await _recorder.start(
-        const RecordConfig(encoder: AudioEncoder.aacLc),
-        path: filePath,
-      );
-      setState(() {
-        _isRecording = true;
-        _recordStartedAt = DateTime.now();
-      });
-    }
-  }
+  Color _cardBorderColor(BuildContext context) =>
+      AppTheme.isDark(context)
+          ? const Color(0xFF475569)
+          : const Color(0xFFCBD5E1);
 
-  Future<void> _promptAttachVoiceNote(File file, int durationSec) async {
-    final phoneCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Upload Walk-in Voice Note'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Recorded ${formatDuration(durationSec)}. Enter the client phone number to attach & run AI summary.'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: phoneCtrl,
-              keyboardType: TextInputType.phone,
-              decoration: const InputDecoration(
-                labelText: 'Client Phone Number',
-                hintText: '+9198XXXXXXXX',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Discard')),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Upload & Analyze'),
-          ),
-        ],
-      ),
-    );
-    final enteredPhone = phoneCtrl.text.trim();
-    phoneCtrl.dispose();
-    if (ok != true || enteredPhone.isEmpty || !mounted) return;
-
-    try {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Uploading voice note & converting speech to text...')),
-      );
-      final res = await ApiService.instance.uploadCallAudio(
-        audioFile: file,
-        phone: enteredPhone,
-        direction: 'outgoing',
-        durationSeconds: durationSec,
-        source: 'voice_note',
-      );
-      if (!mounted) return;
-      final leadId = res['lead']?['id']?.toString() ?? '';
-      final callId = res['call_log']?['id']?.toString();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Voice note transcribed & AI summary saved!'),
-          backgroundColor: AppTheme.success,
-        ),
-      );
-      await refreshAll();
-      if (mounted && leadId.isNotEmpty) {
-        await Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => LeadDetailScreen(leadId: leadId, autoExpandCallId: callId),
-          ),
-        );
-        refreshAll();
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(e.toString().replaceFirst('Exception: ', '')),
-            backgroundColor: AppTheme.danger,
-          ),
-        );
-      }
-    }
-  }
-
-  Widget _kpiCard(String label, String value, IconData icon, Color color) {
+  Widget _kpiTile(String label, String value, IconData icon) {
+    final isDark = AppTheme.isDark(context);
+    final accent = isDark ? const Color(0xFF60A5FA) : AppTheme.primary;
     return Expanded(
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
-          color: AppTheme.surface,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: AppTheme.border),
+          color: AppTheme.cardSurface(context),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: _cardBorderColor(context), width: 1.25),
+          boxShadow: isDark
+              ? null
+              : const [
+                  BoxShadow(
+                    color: Color(0x0D0F172A),
+                    blurRadius: 10,
+                    offset: Offset(0, 3),
+                  ),
+                ],
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Row(
               children: [
-                Icon(icon, size: 15, color: color),
-                const SizedBox(width: 4),
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: isDark ? 0.18 : 0.10),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(icon, size: 18, color: accent),
+                ),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     label,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 10.5,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 13,
                       fontWeight: FontWeight.w600,
-                      color: AppTheme.textMuted,
+                      color: AppTheme.mutedText(context),
                     ),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 5),
+            const SizedBox(height: 12),
             Text(
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 15,
+              style: TextStyle(
+                fontSize: 21,
                 fontWeight: FontWeight.w800,
-                color: AppTheme.textPrimary,
+                color: isDark ? AppTheme.darkTextPrimary : AppTheme.textPrimary,
+                letterSpacing: -0.4,
               ),
             ),
           ],
@@ -251,179 +167,225 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
   }
 
   Widget _leadCard(LeadModel lead) {
+    final isDark = AppTheme.isDark(context);
     final sColor = AppTheme.sentimentColor(lead.sentiment);
     final stColor = AppTheme.stageColor(lead.stage);
-    return Card(
+    return Container(
       key: ValueKey(lead.id),
-      margin: const EdgeInsets.only(bottom: 10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: () async {
-          await Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => LeadDetailScreen(leadId: lead.id),
-            ),
-          );
-          refreshAll();
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(13),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  CircleAvatar(
-                    radius: 20,
-                    backgroundColor: AppTheme.primarySoft,
-                    child: Text(
-                      lead.initials,
-                      style: const TextStyle(
-                        color: AppTheme.primaryDark,
-                        fontWeight: FontWeight.w800,
-                        fontSize: 13.5,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                lead.name,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 15,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              lead.leadCode,
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: AppTheme.textMuted,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                        Text(
-                          lead.phone,
-                          style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Text(
-                    formatInr(lead.dealValue),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 14.5,
-                      color: AppTheme.success,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 9),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: stColor.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      lead.stage,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: stColor,
-                      ),
-                    ),
-                  ),
-                  if (lead.sentiment != null)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: sColor.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        '● ${lead.sentiment}',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: sColor,
-                        ),
-                      ),
-                    ),
-                  if (lead.ownerName != null && lead.ownerName!.isNotEmpty)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: AppTheme.background,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: AppTheme.border),
-                      ),
-                      child: Text(
-                        lead.ownerName!,
-                        style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
-                      ),
-                    ),
-                  if (lead.callCount > 0 || (lead.lastTalkedAt != null && lead.lastTalkedAt!.isNotEmpty))
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: AppTheme.background,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: AppTheme.border),
-                      ),
-                      child: Text(
-                        '${lead.lastDirection == 'missed' ? 'Missed' : lead.lastDirection == 'outgoing' ? 'Out' : 'In'} • ${lead.callCount} call${lead.callCount == 1 ? '' : 's'} • ${formatDateShort(lead.lastTalkedAt)}',
-                        style: const TextStyle(fontSize: 10.5, color: AppTheme.textMuted),
-                      ),
-                    ),
-                ],
-              ),
-              if (lead.lastPromise != null && lead.lastPromise!.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: AppTheme.warningSoft,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    '★ ${lead.lastPromise!}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF854D0E),
-                    ),
-                  ),
-                ),
-              ] else if (lead.lastSummary != null && lead.lastSummary!.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  lead.lastSummary!.split('\n').first,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: AppTheme.cardSurface(context),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: _cardBorderColor(context), width: 1.3),
+        boxShadow: isDark
+            ? null
+            : const [
+                BoxShadow(
+                  color: Color(0x0A0F172A),
+                  blurRadius: 10,
+                  offset: Offset(0, 3),
                 ),
               ],
-            ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(18),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () async {
+            await Navigator.of(context).push(
+              smoothRoute(LeadDetailScreen(leadId: lead.id)),
+            );
+            refreshAll();
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 21,
+                      backgroundColor: AppTheme.softPrimaryBg(context),
+                      child: Text(
+                        lead.initials,
+                        style: TextStyle(
+                          color: isDark ? const Color(0xFF93C5FD) : AppTheme.primaryDark,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  lead.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 16,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                lead.leadCode,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: AppTheme.mutedText(context),
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                          Text(
+                            lead.phone,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: AppTheme.secondaryText(context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      formatInr(lead.dealValue),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15.5,
+                        color: AppTheme.success,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: stColor.withValues(alpha: isDark ? 0.22 : 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        lead.stage,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: stColor,
+                        ),
+                      ),
+                    ),
+                    if (lead.sentiment != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: sColor.withValues(alpha: isDark ? 0.22 : 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          '● ${lead.sentiment}',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: sColor,
+                          ),
+                        ),
+                      ),
+                    if (lead.ownerName != null && lead.ownerName!.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppTheme.subtleTileBg(context),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: AppTheme.cardBorder(context)),
+                        ),
+                        child: Text(
+                          lead.ownerName!,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: AppTheme.secondaryText(context),
+                          ),
+                        ),
+                      ),
+                    if (lead.projectHistory.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppTheme.softPrimaryBg(context),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          '${lead.projectHistory.length + 1} projects',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.softPrimaryText(context),
+                          ),
+                        ),
+                      ),
+                    if (lead.callCount > 0 || (lead.lastTalkedAt != null && lead.lastTalkedAt!.isNotEmpty))
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppTheme.subtleTileBg(context),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: AppTheme.cardBorder(context)),
+                        ),
+                        child: Text(
+                          '${lead.lastDirection == 'missed' ? 'Missed' : lead.lastDirection == 'outgoing' ? 'Out' : 'In'} • ${lead.callCount} call${lead.callCount == 1 ? '' : 's'} • ${formatDateShort(lead.lastTalkedAt)}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.mutedText(context),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                if (lead.lastPromise != null && lead.lastPromise!.isNotEmpty) ...[
+                  const SizedBox(height: 9),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: AppTheme.softWarningBg(context),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Text(
+                      '★ ${lead.lastPromise!}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: isDark ? const Color(0xFFFDE68A) : const Color(0xFF854D0E),
+                      ),
+                    ),
+                  ),
+                ] else if (lead.lastSummary != null && lead.lastSummary!.isNotEmpty) ...[
+                  const SizedBox(height: 9),
+                  Text(
+                    lead.lastSummary!.split('\n').first,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: AppTheme.secondaryText(context),
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ),
       ),
@@ -451,7 +413,7 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
               keyboardType: TextInputType.phone,
               decoration: const InputDecoration(
                 labelText: 'Phone Number',
-                hintText: '+919825011223',
+                hintText: '+91 98XXXXXXXX',
               ),
             ),
             const SizedBox(height: 10),
@@ -468,18 +430,25 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
         ],
       ),
     );
-    if (ok != true || phoneCtrl.text.trim().isEmpty) return;
+    final name = nameCtrl.text.trim();
+    final phone = phoneCtrl.text.trim();
+    final val = double.tryParse(valueCtrl.text.trim()) ?? 0;
+    nameCtrl.dispose();
+    phoneCtrl.dispose();
+    valueCtrl.dispose();
+
+    if (ok != true || phone.isEmpty) return;
     try {
       await ApiService.instance.createLead(
-        phone: phoneCtrl.text.trim(),
-        name: nameCtrl.text.trim().isEmpty ? 'Unknown Caller' : nameCtrl.text.trim(),
-        dealValue: double.tryParse(valueCtrl.text.trim()) ?? 0,
+        phone: phone,
+        name: name.isEmpty ? 'Unknown Caller' : name,
+        dealValue: val,
       );
       refreshAll();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+          SnackBar(content: Text(friendlyErrorMessage(e))),
         );
       }
     }
@@ -487,7 +456,8 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
 
   @override
   Widget build(BuildContext context) {
-    final stages = ['All', ...AppTheme.stages];
+    final stages = ['All', ...AppTheme.stages, 'Personal / Spam'];
+    final isDark = AppTheme.isDark(context);
 
     return Scaffold(
       appBar: AppBar(
@@ -499,70 +469,53 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
             onPressed: _showAddLeadDialog,
           ),
           IconButton(
-            icon: const Icon(Icons.sync),
-            tooltip: 'Sync team leads',
+            icon: const Icon(Icons.sync_rounded),
+            tooltip: 'Refresh',
             onPressed: refreshAll,
           ),
         ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _toggleVoiceNote,
-        backgroundColor: _isRecording ? AppTheme.danger : AppTheme.primary,
-        foregroundColor: Colors.white,
-        icon: Icon(_isRecording ? Icons.stop : Icons.mic),
-        label: Text(_isRecording ? 'Stop Note' : 'Voice Note'),
       ),
       body: RefreshIndicator(
         onRefresh: refreshAll,
         child: CustomScrollView(
           slivers: [
             SliverPadding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
               sliver: SliverToBoxAdapter(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // KPI Strip
-                    Row(
-                      children: [
-                        _kpiCard(
-                          'Leads',
-                          '${_stats?.totalLeads ?? 0}',
-                          Icons.people_outline,
-                          AppTheme.primary,
-                        ),
-                        const SizedBox(width: 8),
-                        _kpiCard(
-                          'Pipeline',
-                          formatInr(_stats?.pipelineValue ?? 0),
-                          Icons.currency_rupee,
-                          AppTheme.success,
-                        ),
-                        const SizedBox(width: 8),
-                        _kpiCard(
-                          'Calls Today',
-                          '${_stats?.callsToday ?? 0}',
-                          Icons.call_outlined,
-                          const Color(0xFF7C3AED),
-                        ),
-                        const SizedBox(width: 8),
-                        _kpiCard(
-                          'Overdue',
-                          '${_stats?.followupsOverdue ?? 0}',
-                          Icons.schedule,
-                          AppTheme.danger,
-                        ),
-                      ],
+                    // Uniform 2x2 Metric Grid (exact same background & style)
+                    IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _kpiTile('Total Leads', '${_stats?.totalLeads ?? 0}', Icons.people_outline_rounded),
+                          const SizedBox(width: 12),
+                          _kpiTile('Pipeline Value', formatInr(_stats?.pipelineValue ?? 0), Icons.currency_rupee_rounded),
+                        ],
+                      ),
                     ),
                     const SizedBox(height: 12),
+                    IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _kpiTile('Calls Today', '${_stats?.callsToday ?? 0}', Icons.call_outlined),
+                          const SizedBox(width: 12),
+                          _kpiTile('Overdue', '${_stats?.followupsOverdue ?? 0}', Icons.schedule_rounded),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
                     TextField(
                       controller: _searchCtrl,
                       decoration: InputDecoration(
                         hintText: 'Search name, phone, or LD-0001...',
-                        prefixIcon: const Icon(Icons.search),
+                        prefixIcon: const Icon(Icons.search_rounded),
                         suffixIcon: _searchCtrl.text.isNotEmpty
                             ? IconButton(
-                                icon: const Icon(Icons.clear),
+                                icon: const Icon(Icons.clear_rounded),
                                 onPressed: () {
                                   _searchCtrl.clear();
                                   refreshAll();
@@ -578,11 +531,11 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
                     ),
                     const SizedBox(height: 10),
                     SizedBox(
-                      height: 38,
+                      height: 40,
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
                         itemCount: stages.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 6),
+                        separatorBuilder: (_, _) => const SizedBox(width: 8),
                         itemBuilder: (ctx, i) {
                           final stage = stages[i];
                           final selected = _selectedStage == stage;
@@ -593,13 +546,17 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
                               setState(() => _selectedStage = stage);
                               refreshAll();
                             },
-                            selectedColor: AppTheme.primarySoft,
+                            selectedColor: AppTheme.softPrimaryBg(context),
                             labelStyle: TextStyle(
-                              fontSize: 12,
+                              fontSize: 13,
                               fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                              color: selected ? AppTheme.primaryDark : AppTheme.textSecondary,
+                              color: selected
+                                  ? (isDark ? const Color(0xFF93C5FD) : AppTheme.primaryDark)
+                                  : AppTheme.secondaryText(context),
                             ),
-                            side: BorderSide(color: selected ? AppTheme.primary : AppTheme.border),
+                            side: BorderSide(
+                              color: selected ? AppTheme.primary : _cardBorderColor(context),
+                            ),
                           );
                         },
                       ),
@@ -609,15 +566,16 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
                       Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: AppTheme.dangerSoft,
-                          borderRadius: BorderRadius.circular(12),
+                          color: AppTheme.softDangerBg(context),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: AppTheme.danger.withValues(alpha: 0.35)),
                         ),
                         child: Row(
                           children: [
                             Expanded(
                               child: Text(
                                 _error!,
-                                style: const TextStyle(color: AppTheme.danger, fontSize: 12.5),
+                                style: const TextStyle(color: AppTheme.danger, fontSize: 13.5),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -641,38 +599,44 @@ class PipelineScreenState extends State<PipelineScreen> with WidgetsBindingObser
                 ),
               )
             else if (_leads.isEmpty)
-              const SliverPadding(
-                padding: EdgeInsets.fromLTRB(14, 0, 14, 90),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
                 sliver: SliverToBoxAdapter(
-                  child: Card(
-                    child: Padding(
-                      padding: EdgeInsets.all(28),
-                      child: Column(
-                        children: [
-                          Icon(Icons.inbox_outlined, size: 42, color: AppTheme.textMuted),
-                          SizedBox(height: 8),
-                          Text(
-                            'No leads found',
-                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
-                          ),
-                          SizedBox(height: 4),
-                          Text(
-                            'Incoming calls, voice notes, and uploaded call recordings will appear here automatically.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
-                          ),
-                        ],
-                      ),
+                  child: Container(
+                    padding: const EdgeInsets.all(28),
+                    decoration: BoxDecoration(
+                      color: AppTheme.cardSurface(context),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(color: _cardBorderColor(context), width: 1.3),
+                    ),
+                    child: Column(
+                      children: [
+                        Icon(Icons.inbox_outlined, size: 42, color: AppTheme.mutedText(context)),
+                        const SizedBox(height: 10),
+                        const Text(
+                          'No leads found',
+                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Registered clients and incoming call activity will appear here.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 13.5, color: AppTheme.mutedText(context)),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               )
             else
               SliverPadding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 90),
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
                 sliver: SliverList.builder(
                   itemCount: _leads.length,
-                  itemBuilder: (_, index) => _leadCard(_leads[index]),
+                  itemBuilder: (_, index) => FadeSlideIn(
+                    index: index,
+                    child: _leadCard(_leads[index]),
+                  ),
                 ),
               ),
           ],

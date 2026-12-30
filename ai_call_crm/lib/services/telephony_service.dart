@@ -34,6 +34,12 @@ class TelephonyService {
     await _channel.invokeMethod('saveConfig', config);
   }
 
+  Future<void> saveLeadCache(String jsonMap) async {
+    try {
+      await _channel.invokeMethod('saveLeadCache', jsonMap);
+    } catch (_) {}
+  }
+
   Future<bool> checkAndRequestOverlayPermission() async {
     return (await _channel.invokeMethod<bool>('checkAndRequestOverlayPermission')) ?? false;
   }
@@ -44,10 +50,6 @@ class TelephonyService {
 
   Future<void> openBatteryOptimizationSettings() async {
     await _channel.invokeMethod('openBatteryOptimizationSettings');
-  }
-
-  Future<void> openNotificationListenerSettings() async {
-    await _channel.invokeMethod('openNotificationListenerSettings');
   }
 
   Future<void> openAccessibilitySettings() async {
@@ -78,6 +80,10 @@ class TelephonyService {
 
   Future<void> clearPendingUploads() async {
     await _channel.invokeMethod('clearPendingUploads');
+  }
+
+  Future<void> showTestPopup() async {
+    await _channel.invokeMethod('showTestPopup');
   }
 
   Future<String?> consumeInitialSharedText() async {

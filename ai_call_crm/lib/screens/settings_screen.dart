@@ -1,11 +1,13 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import '../models/crm_models.dart';
 import '../services/api_service.dart';
 import '../services/telephony_service.dart';
-import 'lead_detail_screen.dart';
+import '../services/theme_service.dart';
 import '../theme/app_theme.dart';
+import '../utils/error_messages.dart';
+import '../utils/smooth_route.dart';
+import 'lead_detail_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final VoidCallback onLogout;
@@ -15,98 +17,90 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _SettingsScreenState extends State<SettingsScreen>
+    with WidgetsBindingObserver {
   bool _tracking = false;
-  bool _waOverlay = false;
   bool _missedWaEnabled = true;
+  bool _busyWaEnabled = true;
   bool _missedWaAutoSend = false;
   String _whatsappPackage = 'com.whatsapp';
-  bool _accessibilityEnabled = false;
   String _simFilter = 'all';
-  String _recordingFolder = '';
 
-  final _serverCtrl = TextEditingController();
+  Map<String, dynamic> _perms = {};
+
   final _waTemplateCtrl = TextEditingController();
-  final _companyCtrl = TextEditingController();
-  final _companyPhoneCtrl = TextEditingController();
-  final _companyEmailCtrl = TextEditingController();
-  final _gstCtrl = TextEditingController();
-
-  // Manual upload
+  final _busyWaTemplateCtrl = TextEditingController();
   final _uploadPhoneCtrl = TextEditingController();
-  String _sttOverride = '';
-  String _llmOverride = '';
   bool _uploading = false;
-  String _uploadStatus = '';
 
-  // Native Sync Status & Retry Queue
-  Map<String, dynamic> _syncStatus = {};
-  bool _retryingQueue = false;
-
-  // Glossary
-  List<GlossaryTermModel> _glossary = [];
-  final _termCtrl = TextEditingController();
-  final _meaningCtrl = TextEditingController();
+  static const _defaultMissedMsg =
+      'Hello, sorry we missed your call. We will get back to you soon. - FireVy Co.';
+  static const _defaultBusyMsg =
+      'Hello, we are currently busy on another call. We will contact you soon. - FireVy Co.';
 
   @override
   void initState() {
     super.initState();
-    _serverCtrl.text = ApiService.instance.baseUrl;
+    WidgetsBinding.instance.addObserver(this);
     _tracking = ApiService.instance.trackingEnabled;
-    _waOverlay = ApiService.instance.whatsappOverlayEnabled;
     _simFilter = ApiService.instance.simFilter;
-    _loadRemoteData();
+    _loadData();
   }
 
   @override
   void dispose() {
-    _serverCtrl.dispose();
+    WidgetsBinding.instance.removeObserver(this);
     _waTemplateCtrl.dispose();
-    _companyCtrl.dispose();
-    _companyPhoneCtrl.dispose();
-    _companyEmailCtrl.dispose();
-    _gstCtrl.dispose();
+    _busyWaTemplateCtrl.dispose();
     _uploadPhoneCtrl.dispose();
-    _termCtrl.dispose();
-    _meaningCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadRemoteData() async {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _loadData();
+    }
+  }
+
+  Future<void> _loadData() async {
     try {
       final perms = await TelephonyService.instance.getPermissionStatus();
-      final sync = await TelephonyService.instance.getSyncStatus();
       if (mounted) {
         setState(() {
-          _recordingFolder = perms['recordingFolderUri']?.toString() ?? '';
+          _perms = perms;
           if (perms['trackingEnabled'] is bool) {
             _tracking = perms['trackingEnabled'] as bool;
           }
-          _accessibilityEnabled = perms['accessibilityEnabled'] == true;
-          _syncStatus = sync;
         });
       }
       final settings = await ApiService.instance.getSettings();
-      final glossary = await ApiService.instance.getGlossary();
       final wa = settings['whatsapp_template'] as Map? ?? {};
-      final brand = settings['company_branding'] as Map? ?? {};
       if (mounted) {
         setState(() {
-          _waTemplateCtrl.text = wa['message']?.toString() ??
-              'Hi! Sorry I missed your call. I\'ll call you back shortly. You can reply here.';
+          _waTemplateCtrl.text = wa['message']?.toString().trim().isNotEmpty == true
+              ? wa['message'].toString()
+              : _defaultMissedMsg;
+          _busyWaTemplateCtrl.text = wa['busy_message']?.toString().trim().isNotEmpty == true
+              ? wa['busy_message'].toString()
+              : _defaultBusyMsg;
           if (wa['enabled'] is bool) _missedWaEnabled = wa['enabled'] as bool;
+          if (wa['busy_enabled'] is bool) _busyWaEnabled = wa['busy_enabled'] as bool;
           if (wa['auto_send'] is bool) _missedWaAutoSend = wa['auto_send'] as bool;
-          if (wa['whatsapp_package'] is String && wa['whatsapp_package'].toString().isNotEmpty) {
+          if (wa['whatsapp_package'] is String &&
+              wa['whatsapp_package'].toString().isNotEmpty) {
             _whatsappPackage = wa['whatsapp_package'].toString();
           }
-          _companyCtrl.text = brand['company_name']?.toString() ?? 'FireVy Solutions';
-          _companyPhoneCtrl.text = brand['phone']?.toString() ?? '';
-          _companyEmailCtrl.text = brand['email']?.toString() ?? '';
-          _gstCtrl.text = brand['gst']?.toString() ?? '';
-          _glossary = glossary;
         });
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          if (_waTemplateCtrl.text.isEmpty) _waTemplateCtrl.text = _defaultMissedMsg;
+          if (_busyWaTemplateCtrl.text.isEmpty) _busyWaTemplateCtrl.text = _defaultBusyMsg;
+        });
+      }
+    }
   }
 
   void _snack(String msg, {bool error = false}) {
@@ -114,7 +108,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(msg),
-        backgroundColor: error ? AppTheme.danger : AppTheme.textPrimary,
+        backgroundColor: error ? AppTheme.danger : (AppTheme.isDark(context) ? const Color(0xFF334155) : AppTheme.textPrimary),
       ),
     );
   }
@@ -122,22 +116,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _syncNativeConfig() async {
     await ApiService.instance.setPreferences(
       sim: _simFilter,
-      waOverlay: _waOverlay,
+      waOverlay: false,
       tracking: _tracking,
     );
     await TelephonyService.instance.saveConfig({
       'baseUrl': ApiService.instance.baseUrl,
       'token': ApiService.instance.token,
       'userName': ApiService.instance.currentUser?.name ?? '',
+      'companyName': 'FireVy Co.',
       'simFilter': _simFilter,
-      'whatsappOverlayEnabled': _waOverlay,
+      'whatsappOverlayEnabled': false,
       'trackingEnabled': _tracking,
-      'missedWaTemplate': _waTemplateCtrl.text.trim(),
+      'missedWaTemplate': _waTemplateCtrl.text.trim().isEmpty
+          ? _defaultMissedMsg
+          : _waTemplateCtrl.text.trim(),
       'missedWaEnabled': _missedWaEnabled,
+      'busyWaTemplate': _busyWaTemplateCtrl.text.trim().isEmpty
+          ? _defaultBusyMsg
+          : _busyWaTemplateCtrl.text.trim(),
+      'busyWaEnabled': _busyWaEnabled,
       'missedWaAutoSend': _missedWaAutoSend,
       'whatsappPackage': _whatsappPackage,
-      'companyName': _companyCtrl.text.trim(),
     });
+  }
+
+  Future<void> _saveWaSettings() async {
+    try {
+      await ApiService.instance.updateSettings({
+        'whatsapp_template': {
+          'message': _waTemplateCtrl.text.trim().isEmpty
+              ? _defaultMissedMsg
+              : _waTemplateCtrl.text.trim(),
+          'busy_message': _busyWaTemplateCtrl.text.trim().isEmpty
+              ? _defaultBusyMsg
+              : _busyWaTemplateCtrl.text.trim(),
+          'company_name': 'FireVy Co.',
+          'enabled': _missedWaEnabled,
+          'busy_enabled': _busyWaEnabled,
+          'auto_send': _missedWaAutoSend,
+          'whatsapp_package': _whatsappPackage,
+        },
+      });
+      await _syncNativeConfig();
+      _snack('Missed-call & busy WhatsApp settings saved.');
+    } catch (_) {
+      await _syncNativeConfig();
+      _snack('Saved on this device.');
+    }
   }
 
   Future<void> _pickAndUploadAudio() async {
@@ -147,143 +172,276 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (files.isEmpty || files.first.path == null) return;
     if (_uploadPhoneCtrl.text.trim().isEmpty) {
-      _snack('Enter a phone number first', error: true);
+      _snack('Enter the client phone number first.', error: true);
       return;
     }
 
-    setState(() {
-      _uploading = true;
-      _uploadStatus = 'Uploading audio & converting speech to text...';
-    });
+    setState(() => _uploading = true);
     try {
       final res = await ApiService.instance.uploadCallAudio(
         audioFile: File(files.first.path!),
         phone: _uploadPhoneCtrl.text.trim(),
         direction: 'incoming',
         source: 'sim_call',
-        sttProvider: _sttOverride.isEmpty ? null : _sttOverride,
-        llmProvider: _llmOverride.isEmpty ? null : _llmOverride,
       );
       if (!mounted) return;
       final leadId = res['lead']?['id']?.toString() ?? '';
       final callId = res['call_log']?['id']?.toString();
-      final warning = res['warning']?.toString();
-      setState(() => _uploadStatus = '');
-      _snack(
-        warning != null && warning.isNotEmpty
-            ? 'Transcript saved! Note: $warning'
-            : 'Audio transcribed & AI summary saved!',
-      );
+      _snack('Recording transcribed & summary ready.');
       if (leadId.isNotEmpty) {
         await Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => LeadDetailScreen(
+          smoothRoute(
+            LeadDetailScreen(
               leadId: leadId,
               autoExpandCallId: callId,
+              highlightCallId: callId,
             ),
           ),
         );
       }
     } catch (e) {
       if (!mounted) return;
-      setState(() => _uploadStatus = '');
-      _snack(e.toString().replaceFirst('Exception: ', ''), error: true);
+      _snack(friendlyErrorMessage(e), error: true);
     } finally {
-      if (mounted) {
-        setState(() {
-          _uploading = false;
-          _uploadStatus = '';
-        });
-      }
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
-  Future<void> _saveServerSettings() async {
-    try {
-      await ApiService.instance.setBaseUrl(_serverCtrl.text);
-      await ApiService.instance.updateSettings({
-        'whatsapp_template': {
-          'message': _waTemplateCtrl.text.trim(),
-          'enabled': _missedWaEnabled,
-          'auto_send': _missedWaAutoSend,
-          'whatsapp_package': _whatsappPackage,
-        },
-        'company_branding': {
-          'company_name': _companyCtrl.text.trim(),
-          'phone': _companyPhoneCtrl.text.trim(),
-          'email': _companyEmailCtrl.text.trim(),
-          'gst': _gstCtrl.text.trim(),
-          'terms': 'Quotation valid for 15 days. 50% advance to confirm order.',
-        },
-      });
-      await _syncNativeConfig();
-      _snack('Settings saved!');
-    } catch (e) {
-      _snack(e.toString().replaceFirst('Exception: ', ''), error: true);
-    }
+  Widget _automationStepRow({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool ok,
+    required VoidCallback onTap,
+  }) {
+    final bg = ok ? AppTheme.softSuccessBg(context) : AppTheme.softWarningBg(context);
+    final fg = ok ? AppTheme.softSuccessText(context) : AppTheme.softWarningText(context);
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+      leading: CircleAvatar(
+        radius: 19,
+        backgroundColor: bg,
+        child: Icon(icon, color: fg, size: 20),
+      ),
+      title: Text(title, style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5, color: AppTheme.primaryTextColor(context))),
+      subtitle: Text(subtitle, style: TextStyle(fontSize: 12.5, color: AppTheme.mutedText(context))),
+      trailing: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          ok ? 'ON' : 'OFF',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w800,
+            color: fg,
+          ),
+        ),
+      ),
+      onTap: onTap,
+    );
   }
 
-  Future<void> _addGlossary() async {
-    if (_termCtrl.text.trim().isEmpty || _meaningCtrl.text.trim().isEmpty) return;
-    try {
-      final term = await ApiService.instance.addGlossaryTerm(
-        _termCtrl.text.trim(),
-        _meaningCtrl.text.trim(),
-      );
-      setState(() {
-        _glossary.add(term);
-        _termCtrl.clear();
-        _meaningCtrl.clear();
-      });
-    } catch (e) {
-      _snack(e.toString().replaceFirst('Exception: ', ''), error: true);
-    }
+  Widget _permRow(String title, bool ok, VoidCallback onTap) {
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+      leading: Icon(
+        ok ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+        color: ok ? AppTheme.success : AppTheme.warning,
+        size: 22,
+      ),
+      title: Text(
+        title,
+        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+      ),
+      trailing: TextButton(
+        onPressed: onTap,
+        child: Text(ok ? 'Active' : 'Enable'),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final user = ApiService.instance.currentUser;
+    final phoneOk = _perms['phone'] == true;
+    final overlayOk = _perms['overlay'] == true;
+    final folderOk = _perms['recordingFolder'] == true;
+    final batteryOk = _perms['battery'] == true;
+    final accOk = _perms['accessibilityEnabled'] == true;
+
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings & Tools')),
+      appBar: AppBar(title: const Text('Settings')),
       body: ListView(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.all(16),
         children: [
-          // User Profile card
+          // User Profile Header
           Card(
             child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               leading: CircleAvatar(
-                backgroundColor: AppTheme.primarySoft,
+                radius: 24,
+                backgroundColor: AppTheme.softPrimaryBg(context),
                 child: Text(
-                  (user?.name ?? 'U').substring(0, 1).toUpperCase(),
-                  style: const TextStyle(fontWeight: FontWeight.w800, color: AppTheme.primary),
+                  (user?.name ?? 'S').substring(0, 1).toUpperCase(),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 18,
+                    color: AppTheme.softPrimaryText(context),
+                  ),
                 ),
               ),
-              title: Text(user?.name ?? 'Staff', style: const TextStyle(fontWeight: FontWeight.w700)),
-              subtitle: Text('${user?.email ?? ''} • ${user?.role ?? ''}'),
-              trailing: TextButton(
-                onPressed: () async {
-                  await TelephonyService.instance.stopCallTracking();
-                  await ApiService.instance.logout();
-                  widget.onLogout();
-                },
-                child: const Text('Logout', style: TextStyle(color: AppTheme.danger)),
+              title: Text(
+                user?.name ?? 'Sales Rep',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16, color: AppTheme.primaryTextColor(context)),
+              ),
+              subtitle: Text(
+                user?.email ?? '',
+                style: TextStyle(fontSize: 13.5, color: AppTheme.mutedText(context)),
               ),
             ),
           ),
-          const SizedBox(height: 14),
+          // Appearance (Light / Dark / System)
+          const SizedBox(height: 18),
+          Text(
+            'APPEARANCE',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.mutedText(context),
+              letterSpacing: 0.4,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: ListenableBuilder(
+                listenable: ThemeService.instance,
+                builder: (context, _) => SegmentedButton<ThemeMode>(
+                  segments: const [
+                    ButtonSegment(
+                      value: ThemeMode.light,
+                      icon: Icon(Icons.light_mode_rounded, size: 18),
+                      label: Text('Light'),
+                    ),
+                    ButtonSegment(
+                      value: ThemeMode.dark,
+                      icon: Icon(Icons.dark_mode_rounded, size: 18),
+                      label: Text('Dark'),
+                    ),
+                  ],
+                  selected: {ThemeService.instance.mode},
+                  onSelectionChanged: (s) {
+                    ThemeService.instance.setMode(s.first);
+                  },
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
 
-          // Call Tracking & Overlay
-          const Text(
-            'CALL TRACKING & OVERLAY',
-            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppTheme.textMuted),
+          // 3-Step Automation Setup Guide Card
+          Text(
+            'AUTOMATION SETUP',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.mutedText(context),
+              letterSpacing: 0.4,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Column(
+                children: [
+                  _automationStepRow(
+                    icon: Icons.phone_in_talk_rounded,
+                    title: 'Call & Overlay Access',
+                    subtitle: 'Phone, Call Log & Display Over Other Apps',
+                    ok: phoneOk && overlayOk,
+                    onTap: () async {
+                      if (!phoneOk) {
+                        await TelephonyService.instance.checkAndRequestPhonePermissions();
+                      } else {
+                        await TelephonyService.instance.checkAndRequestOverlayPermission();
+                      }
+                      _loadData();
+                    },
+                  ),
+                  const Divider(height: 1),
+                  _automationStepRow(
+                    icon: Icons.battery_charging_full_rounded,
+                    title: 'Unrestricted Battery',
+                    subtitle: 'Keeps call detection active in background',
+                    ok: batteryOk,
+                    onTap: () async {
+                      await TelephonyService.instance.openBatteryOptimizationSettings();
+                    },
+                  ),
+                  const Divider(height: 1),
+                  _automationStepRow(
+                    icon: Icons.accessibility_new_rounded,
+                    title: 'WhatsApp Auto-Send',
+                    subtitle: 'Android 13+: Allow Restricted Settings in App Info first',
+                    ok: accOk,
+                    onTap: () async {
+                      await TelephonyService.instance.openAccessibilitySettings();
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+
+          // Permissions & Call Tracking
+          Text(
+            'CALL PERMISSIONS & TRACKING',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.mutedText(context),
+              letterSpacing: 0.4,
+            ),
           ),
           const SizedBox(height: 8),
           Card(
             child: Column(
               children: [
+                _permRow('Phone & Call Logs', phoneOk, () async {
+                  await TelephonyService.instance.checkAndRequestPhonePermissions();
+                  _loadData();
+                }),
+                const Divider(height: 1),
+                _permRow('Display Over Other Apps', overlayOk, () async {
+                  await TelephonyService.instance.checkAndRequestOverlayPermission();
+                  _loadData();
+                }),
+                const Divider(height: 1),
+                _permRow('Dialer Recording Folder', folderOk, () async {
+                  await TelephonyService.instance.pickRecordingFolder();
+                  _loadData();
+                }),
+                const Divider(height: 1),
+                _permRow('Battery Unrestricted', batteryOk, () async {
+                  await TelephonyService.instance.openBatteryOptimizationSettings();
+                }),
+                const Divider(height: 1),
                 SwitchListTile(
-                  title: const Text('Auto Call Tracking', style: TextStyle(fontWeight: FontWeight.w600)),
-                  subtitle: const Text('Show floating CRM card on incoming SIM calls'),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                  title: const Text(
+                    'Auto Call Tracking',
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+                  ),
+                  subtitle: const Text(
+                    'For clearest both-side in-app recording on Android 10+, use speakerphone or keep Dialer Folder Sync enabled as backup.',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
                   value: _tracking,
                   onChanged: (v) async {
                     setState(() => _tracking = v);
@@ -297,7 +455,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  title: const Text('Multi-SIM Filter', style: TextStyle(fontWeight: FontWeight.w600)),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 14),
+                  title: const Text(
+                    'Multi-SIM Filter',
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+                  ),
                   trailing: DropdownButton<String>(
                     value: _simFilter,
                     underline: const SizedBox(),
@@ -313,341 +475,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     },
                   ),
                 ),
-                const Divider(height: 1),
-                SwitchListTile(
-                  title: const Text('WhatsApp Call Overlay', style: TextStyle(fontWeight: FontWeight.w600)),
-                  subtitle: const Text('Optional • VoIP audio recording is OS-restricted'),
-                  value: _waOverlay,
-                  onChanged: (v) async {
-                    setState(() => _waOverlay = v);
-                    await _syncNativeConfig();
-                    if (v) {
-                      await TelephonyService.instance.openNotificationListenerSettings();
-                    }
-                  },
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  title: const Text('Dialer Recording Folder', style: TextStyle(fontWeight: FontWeight.w600)),
-                  subtitle: Text(
-                    _recordingFolder.isEmpty ? 'Not selected yet' : _recordingFolder,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 11.5),
-                  ),
-                  trailing: OutlinedButton(
-                    onPressed: () async {
-                      final uri = await TelephonyService.instance.pickRecordingFolder();
-                      if (uri != null) setState(() => _recordingFolder = uri);
-                    },
-                    child: const Text('Pick'),
-                  ),
-                ),
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 18),
 
-          // Sync Status & Pending / Failed Uploads
-          const Text(
-            'SYNC STATUS & PENDING / FAILED UPLOADS',
-            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppTheme.textMuted),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Status: ${_syncStatus['lastStatus'] ?? 'Idle'}',
-                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: () async {
-                          await TelephonyService.instance.scanMissedRecordingsNow();
-                          _snack('Scanning recording folder...');
-                          await Future.delayed(const Duration(seconds: 2));
-                          await _loadRemoteData();
-                        },
-                        icon: const Icon(Icons.radar, size: 17),
-                        label: const Text('Scan Now'),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.refresh, size: 20),
-                        tooltip: 'Refresh sync status',
-                        onPressed: _loadRemoteData,
-                      ),
-                    ],
-                  ),
-                  Text(
-                    'Last Call: ${(_syncStatus['lastCall']?.toString().isNotEmpty == true) ? _syncStatus['lastCall'] : 'None yet'}',
-                    style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Last Folder: ${(_syncStatus['lastFolder']?.toString().isNotEmpty == true) ? _syncStatus['lastFolder'] : 'Not scanned yet'}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Audio Files Found: ${_syncStatus['filesFound'] ?? 0}',
-                    style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
-                  ),
-                  if ((_syncStatus['lastError']?.toString() ?? '').isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: AppTheme.dangerSoft,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        _syncStatus['lastError'].toString(),
-                        style: const TextStyle(fontSize: 11.5, color: AppTheme.danger),
-                      ),
-                    ),
-                  ],
-                  if ((_syncStatus['pendingCount'] as int? ?? 0) > 0) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      'Pending / Failed Queue (${_syncStatus['pendingCount']})',
-                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
-                    ),
-                    const SizedBox(height: 4),
-                    ...((_syncStatus['pendingUploads'] as List? ?? []).map((item) {
-                      final m = Map<String, dynamic>.from(item as Map);
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Text(
-                          '• ${m['name']} (${m['phone']}) — ${m['error'] ?? 'Waiting retry'}',
-                          style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
-                        ),
-                      );
-                    })),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: _retryingQueue
-                                ? null
-                                : () async {
-                                    setState(() => _retryingQueue = true);
-                                    await TelephonyService.instance.retryPendingUploads();
-                                    _snack('Retry job queued!');
-                                    await Future.delayed(const Duration(seconds: 2));
-                                    await _loadRemoteData();
-                                    if (mounted) setState(() => _retryingQueue = false);
-                                  },
-                            icon: const Icon(Icons.replay, size: 17),
-                            label: const Text('Retry Uploads'),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        OutlinedButton(
-                          onPressed: () async {
-                            await TelephonyService.instance.clearPendingUploads();
-                            await _loadRemoteData();
-                          },
-                          child: const Text('Clear'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
+          // Missed-Call & Busy WhatsApp Auto-Reply
+          Text(
+            'MISSED-CALL & BUSY AUTO-REPLY (FIREVY CO.)',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.mutedText(context),
+              letterSpacing: 0.4,
             ),
           ),
-          const SizedBox(height: 14),
-
-          // Manual Audio Upload
-          const Text(
-            'MANUAL CALL AUDIO UPLOAD',
-            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppTheme.textMuted),
-          ),
           const SizedBox(height: 8),
           Card(
             child: Padding(
-              padding: const EdgeInsets.all(14),
+              padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  TextField(
-                    controller: _uploadPhoneCtrl,
-                    keyboardType: TextInputType.phone,
-                    decoration: const InputDecoration(
-                      labelText: 'Lead Phone Number',
-                      hintText: '+9198XXXXXXXX',
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          initialValue: _sttOverride,
-                          decoration: const InputDecoration(labelText: 'STT Provider', isDense: true),
-                          items: const [
-                            DropdownMenuItem(value: '', child: Text('Default')),
-                            DropdownMenuItem(value: 'groq', child: Text('Groq')),
-                            DropdownMenuItem(value: 'deepgram', child: Text('Deepgram')),
-                            DropdownMenuItem(value: 'assemblyai', child: Text('AssemblyAI')),
-                          ],
-                          onChanged: (v) => setState(() => _sttOverride = v ?? ''),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          initialValue: _llmOverride,
-                          decoration: const InputDecoration(labelText: 'LLM Provider', isDense: true),
-                          items: const [
-                            DropdownMenuItem(value: '', child: Text('Default')),
-                            DropdownMenuItem(value: 'gemini', child: Text('Gemini')),
-                            DropdownMenuItem(value: 'groq', child: Text('Groq')),
-                          ],
-                          onChanged: (v) => setState(() => _llmOverride = v ?? ''),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  ElevatedButton.icon(
-                    onPressed: _uploading ? null : _pickAndUploadAudio,
-                    icon: _uploading
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
-                          )
-                        : const Icon(Icons.upload_file),
-                    label: Text(
-                      _uploading
-                          ? 'Processing Audio & AI...'
-                          : 'Pick Audio (.mp3 / .m4a / .wav)',
-                    ),
-                  ),
-                  if (_uploadStatus.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      _uploadStatus,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.primary,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          // Business Glossary
-          const Text(
-            'HINGLISH / GUJLISH BUSINESS GLOSSARY',
-            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppTheme.textMuted),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _termCtrl,
-                          decoration: const InputDecoration(labelText: 'Term', isDense: true),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        flex: 2,
-                        child: TextField(
-                          controller: _meaningCtrl,
-                          decoration: const InputDecoration(labelText: 'Meaning', isDense: true),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      IconButton.filled(
-                        onPressed: _addGlossary,
-                        icon: const Icon(Icons.add),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (_glossary.isEmpty)
-                    const Text(
-                      'No glossary terms yet. Add product names or local slang for sharper AI transcription.',
-                      style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
-                    )
-                  else
-                    ..._glossary.map(
-                      (g) => ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(g.term, style: const TextStyle(fontWeight: FontWeight.w700)),
-                        subtitle: Text(g.meaning),
-                        trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline, color: AppTheme.danger, size: 20),
-                          onPressed: () async {
-                            await ApiService.instance.deleteGlossaryTerm(g.id);
-                            setState(() => _glossary.removeWhere((x) => x.id == g.id));
-                          },
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          // Server URL, WA template & Branding
-          const Text(
-            'BACKEND, WHATSAPP TEMPLATE & QUOTE BRANDING',
-            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppTheme.textMuted),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    controller: _serverCtrl,
-                    decoration: const InputDecoration(labelText: 'Backend Server URL', isDense: true),
-                  ),
-                  const SizedBox(height: 10),
                   TextField(
                     controller: _waTemplateCtrl,
-                    maxLines: 2,
+                    maxLines: 3,
                     decoration: const InputDecoration(
-                      labelText: 'Missed-Call WhatsApp Template',
-                      isDense: true,
+                      labelText: 'Missed / Cut Call Message',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _busyWaTemplateCtrl,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      labelText: 'Busy (On Another Call) Message',
                     ),
                   ),
                   const SizedBox(height: 8),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    title: const Text('Missed-Call WhatsApp Reply', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-                    subtitle: const Text('Mode A (Default): instant notification with Send WhatsApp button (10m cooldown)'),
+                    title: const Text(
+                      'Enable Missed-Call Reply',
+                      style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+                    ),
+                    subtitle: Text(
+                      'Triggers automatically on every missed or cut call',
+                      style: TextStyle(fontSize: 13, color: AppTheme.mutedText(context)),
+                    ),
                     value: _missedWaEnabled,
                     onChanged: (v) async {
                       setState(() => _missedWaEnabled = v);
@@ -656,36 +531,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    dense: true,
+                    title: const Text(
+                      'Enable Busy-Call Reply',
+                      style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+                    ),
+                    subtitle: Text(
+                      'Auto-reply to second caller while on a call',
+                      style: TextStyle(fontSize: 13, color: AppTheme.mutedText(context)),
+                    ),
+                    value: _busyWaEnabled,
+                    onChanged: (v) async {
+                      setState(() => _busyWaEnabled = v);
+                      await _syncNativeConfig();
+                    },
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
                     title: Row(
                       children: [
                         const Expanded(
                           child: Text(
-                            'Auto-Send via Accessibility (Optional)',
-                            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                            'Auto-Send (Accessibility)',
+                            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
                           ),
                         ),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                           decoration: BoxDecoration(
-                            color: _accessibilityEnabled ? AppTheme.successSoft : AppTheme.warningSoft,
-                            borderRadius: BorderRadius.circular(6),
+                            color: accOk ? AppTheme.softSuccessBg(context) : AppTheme.softWarningBg(context),
+                            borderRadius: BorderRadius.circular(8),
                           ),
                           child: Text(
-                            _accessibilityEnabled ? 'ON' : 'OFF',
+                            accOk ? 'ON' : 'OFF',
                             style: TextStyle(
-                              fontSize: 10,
+                              fontSize: 12,
                               fontWeight: FontWeight.w800,
-                              color: _accessibilityEnabled ? AppTheme.success : AppTheme.warning,
+                              color: accOk ? AppTheme.softSuccessText(context) : AppTheme.softWarningText(context),
                             ),
                           ),
                         ),
                       ],
-                    ),
-                    subtitle: Text(
-                      _accessibilityEnabled
-                          ? 'Mode B active: auto-opens WhatsApp & taps Send once on missed calls'
-                          : 'Mode B: enable Accessibility Service for hands-free sending',
                     ),
                     value: _missedWaAutoSend,
                     onChanged: (v) async {
@@ -693,13 +578,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       await _syncNativeConfig();
                     },
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
                     initialValue: _whatsappPackage,
-                    decoration: const InputDecoration(
-                      labelText: 'WhatsApp App',
-                      isDense: true,
-                    ),
+                    decoration: const InputDecoration(labelText: 'WhatsApp App'),
                     items: const [
                       DropdownMenuItem(value: 'com.whatsapp', child: Text('WhatsApp')),
                       DropdownMenuItem(value: 'com.whatsapp.w4b', child: Text('WhatsApp Business')),
@@ -710,48 +592,112 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       await _syncNativeConfig();
                     },
                   ),
-                  if (_missedWaAutoSend && !_accessibilityEnabled) ...[
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          await TelephonyService.instance.openAccessibilitySettings();
-                        },
-                        icon: const Icon(Icons.accessibility_new, size: 17),
-                        label: const Text('Open Accessibility Settings'),
-                      ),
-                    ),
-                  ],
                   const SizedBox(height: 10),
-                  TextField(
-                    controller: _companyCtrl,
-                    decoration: const InputDecoration(labelText: 'Company Name (PDF Quotes)', isDense: true),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.subtleTileBg(context),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppTheme.cardBorder(context)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'How to Enable Accessibility',
+                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '1. Android 13+ (if grayed out): Phone Settings → Apps → AI Call CRM → ⋮ → Allow restricted settings.\n'
+                          '2. Phone Settings → Accessibility → Downloaded apps → AI Call CRM.\n'
+                          '3. Switch ON → tap Allow, then return here to confirm the green ON badge.',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.4,
+                            color: AppTheme.secondaryText(context),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _companyPhoneCtrl,
-                    decoration: const InputDecoration(labelText: 'Company Phone', isDense: true),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _companyEmailCtrl,
-                    decoration: const InputDecoration(labelText: 'Company Email', isDense: true),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _gstCtrl,
-                    decoration: const InputDecoration(labelText: 'GSTIN (optional)', isDense: true),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: () => TelephonyService.instance.openAccessibilitySettings(),
+                    icon: const Icon(Icons.accessibility_new, size: 18),
+                    label: const Text('Open Accessibility Settings'),
                   ),
                   const SizedBox(height: 12),
                   ElevatedButton.icon(
-                    onPressed: _saveServerSettings,
-                    icon: const Icon(Icons.save),
-                    label: const Text('Save Settings'),
+                    onPressed: _saveWaSettings,
+                    icon: const Icon(Icons.save_rounded, size: 19),
+                    label: const Text('Save Auto-Reply Settings'),
                   ),
                 ],
               ),
             ),
+          ),
+          const SizedBox(height: 18),
+
+          // Manual Call Audio Upload
+          Text(
+            'UPLOAD CALL RECORDING',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.mutedText(context),
+              letterSpacing: 0.4,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: _uploadPhoneCtrl,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(
+                      labelText: 'Client Phone Number',
+                      hintText: '+91 98XXXXXXXX',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  ElevatedButton.icon(
+                    onPressed: _uploading ? null : _pickAndUploadAudio,
+                    icon: _uploading
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                          )
+                        : const Icon(Icons.upload_file_rounded),
+                    label: Text(
+                      _uploading ? 'Processing Recording...' : 'Select & Upload Audio',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // Sign Out Button
+          OutlinedButton.icon(
+            onPressed: () async {
+              await TelephonyService.instance.stopCallTracking();
+              await ApiService.instance.logout();
+              widget.onLogout();
+            },
+            style: OutlinedButton.styleFrom(
+              foregroundColor: AppTheme.softDangerText(context),
+              side: BorderSide(color: AppTheme.danger.withValues(alpha: 0.55)),
+              minimumSize: const Size.fromHeight(50),
+            ),
+            icon: const Icon(Icons.logout_rounded),
+            label: const Text('Sign Out'),
           ),
           const SizedBox(height: 24),
         ],

@@ -25,8 +25,8 @@ object CrmApiClient {
             val url = URL("$baseUrl/api/leads/by-phone/$encodedPhone?autoCreate=$autoCreate")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 3000
+                readTimeout = 4000
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Accept", "application/json")
             }
@@ -198,6 +198,50 @@ object CrmApiClient {
         } catch (e: Exception) {
             Log.e(TAG, "uploadCallRecording error: ${e.message}")
             Pair(false, e.message ?: "Network error during upload")
+        }
+    }
+
+    fun sendAutoWhatsapp(
+        ctx: Context,
+        phone: String,
+        type: String,
+        message: String
+    ): Boolean {
+        val baseUrl = CrmConfigStore.getBaseUrl(ctx)
+        val token = CrmConfigStore.getJwtToken(ctx)
+        if (baseUrl.isEmpty() || token.isEmpty()) return false
+
+        val normalized = normalizePhoneDigits(phone)
+        return try {
+            val url = URL("$baseUrl/api/whatsapp/send-auto")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject()
+                .put("phone", normalized)
+                .put("type", type)
+                .put("message", message)
+                .toString()
+            BufferedOutputStream(conn.outputStream).use {
+                it.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use(BufferedReader::readText) ?: ""
+            conn.disconnect()
+            if (code in 200..299 && body.isNotEmpty()) {
+                JSONObject(body).optBoolean("sent", false)
+            } else {
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "sendAutoWhatsapp error: ${e.message}")
+            false
         }
     }
 

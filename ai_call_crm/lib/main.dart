@@ -4,15 +4,19 @@ import 'screens/lead_detail_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/pipeline_screen.dart';
 import 'screens/settings_screen.dart';
-import 'screens/permissions_setup_screen.dart';
+import 'screens/splash_screen.dart';
 import 'services/api_service.dart';
+import 'services/meeting_reminder_service.dart';
 import 'services/telephony_service.dart';
+import 'services/theme_service.dart';
 import 'theme/app_theme.dart';
+import 'utils/error_messages.dart';
+
+final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Never crash the app on uncaught framework/platform errors
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
   };
@@ -22,10 +26,24 @@ Future<void> main() async {
   };
 
   try {
+    await ThemeService.instance.init();
+  } catch (_) {}
+
+  try {
     await ApiService.instance.init();
   } catch (e) {
-    debugPrint('ApiService init failed (continuing with defaults): $e');
+    debugPrint('ApiService init skipped: $e');
   }
+
+  try {
+    await MeetingReminderService.instance.init(
+      onTapLead: (leadId) {
+        rootNavigatorKey.currentState?.push(
+          MaterialPageRoute(builder: (_) => LeadDetailScreen(leadId: leadId)),
+        );
+      },
+    );
+  } catch (_) {}
 
   runApp(const AiCallCrmApp());
 }
@@ -35,11 +53,17 @@ class AiCallCrmApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'AI Call CRM',
-      debugShowCheckedModeBanner: false,
-      theme: AppTheme.light(),
-      home: const _RootGate(),
+    return ListenableBuilder(
+      listenable: ThemeService.instance,
+      builder: (context, _) => MaterialApp(
+        navigatorKey: rootNavigatorKey,
+        title: 'AI Call CRM',
+        debugShowCheckedModeBanner: false,
+        theme: AppTheme.light(),
+        darkTheme: AppTheme.dark(),
+        themeMode: ThemeService.instance.mode,
+        home: const _RootGate(),
+      ),
     );
   }
 }
@@ -52,18 +76,33 @@ class _RootGate extends StatefulWidget {
 }
 
 class _RootGateState extends State<_RootGate> {
+  bool _showSplash = true;
+
   bool get _isLoggedIn =>
       ApiService.instance.token != null && ApiService.instance.token!.isNotEmpty;
 
   @override
   Widget build(BuildContext context) {
-    if (!_isLoggedIn) {
-      return LoginScreen(
-        onAuthenticated: () => setState(() {}),
-      );
-    }
-    return HomeShell(
-      onLogout: () => setState(() {}),
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 380),
+      switchInCurve: Curves.easeOut,
+      switchOutCurve: Curves.easeIn,
+      child: _showSplash
+          ? SplashScreen(
+              key: const ValueKey('splash'),
+              onComplete: () {
+                if (mounted) setState(() => _showSplash = false);
+              },
+            )
+          : (!_isLoggedIn
+              ? LoginScreen(
+                  key: const ValueKey('login'),
+                  onAuthenticated: () => setState(() {}),
+                )
+              : HomeShell(
+                  key: const ValueKey('home'),
+                  onLogout: () => setState(() {}),
+                )),
     );
   }
 }
@@ -111,11 +150,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         onSharedText: (text) => _handleSharedWhatsAppText(text),
         onOpenLead: (leadId, openMeeting) => _openLead(leadId, openMeeting),
       );
-    } catch (e) {
-      debugPrint('Failed to register telephony handler: $e');
-    }
+    } catch (_) {}
 
     try {
+      bool popupOnly = false;
+      try {
+        final h = await ApiService.instance.checkHealth();
+        popupOnly = h['popupOnlyRegisteredLeads'] == true;
+      } catch (_) {}
       await TelephonyService.instance.saveConfig({
         'baseUrl': ApiService.instance.baseUrl,
         'token': ApiService.instance.token,
@@ -123,19 +165,16 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         'simFilter': ApiService.instance.simFilter,
         'whatsappOverlayEnabled': ApiService.instance.whatsappOverlayEnabled,
         'trackingEnabled': ApiService.instance.trackingEnabled,
+        'popupOnlyRegistered': popupOnly,
       });
-    } catch (e) {
-      debugPrint('Native config sync skipped: $e');
-    }
+    } catch (_) {}
 
     try {
       final initialShared = await TelephonyService.instance.consumeInitialSharedText();
       if (initialShared != null && initialShared.isNotEmpty && mounted) {
         _handleSharedWhatsAppText(initialShared);
       }
-    } catch (e) {
-      debugPrint('Initial shared text check skipped: $e');
-    }
+    } catch (_) {}
 
     try {
       final initialLead = await TelephonyService.instance.consumeInitialOpenLead();
@@ -144,18 +183,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         final openMeet = initialLead['openMeeting'] == true;
         if (id.isNotEmpty) _openLead(id, openMeet);
       }
-    } catch (e) {
-      debugPrint('Initial open lead check skipped: $e');
-    }
+    } catch (_) {}
   }
 
   void _openLead(String leadId, bool openMeeting) {
     if (!mounted) return;
     Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => LeadDetailScreen(
+      PageRouteBuilder(
+        pageBuilder: (_, _, _) => LeadDetailScreen(
           leadId: leadId,
           openMeetingOnLoad: openMeeting,
+        ),
+        transitionsBuilder: (_, anim, _, child) => FadeTransition(
+          opacity: anim,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0.04, 0),
+              end: Offset.zero,
+            ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic)),
+            child: child,
+          ),
         ),
       ),
     );
@@ -177,7 +224,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               keyboardType: TextInputType.phone,
               decoration: const InputDecoration(
                 labelText: 'Client Phone Number',
-                hintText: '+919825011223',
+                hintText: '+91 98XXXXXXXX',
               ),
             ),
             const SizedBox(height: 10),
@@ -194,19 +241,23 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (ok != true || phoneCtrl.text.trim().isEmpty) return;
+    final phone = phoneCtrl.text.trim();
+    final text = textCtrl.text.trim();
+    phoneCtrl.dispose();
+    textCtrl.dispose();
+    if (ok != true || phone.isEmpty) return;
 
     try {
       await ApiService.instance.testTranscript(
-        phone: phoneCtrl.text.trim(),
-        transcript: textCtrl.text.trim(),
+        phone: phone,
+        transcript: text,
         source: 'whatsapp_text',
       );
       _pipelineKey.currentState?.refreshAll();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Shared WhatsApp text analyzed & attached to lead!'),
+            content: Text('WhatsApp message analyzed & attached.'),
             backgroundColor: AppTheme.success,
           ),
         );
@@ -215,7 +266,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(e.toString().replaceFirst('Exception: ', '')),
+            content: Text(friendlyErrorMessage(e)),
             backgroundColor: AppTheme.danger,
           ),
         );
@@ -227,7 +278,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final pages = [
       PipelineScreen(key: _pipelineKey),
-      const PermissionsSetupScreen(),
       SettingsScreen(onLogout: widget.onLogout),
     ];
 
@@ -244,11 +294,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             icon: Icon(Icons.view_kanban_outlined),
             selectedIcon: Icon(Icons.view_kanban),
             label: 'Pipeline',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.verified_user_outlined),
-            selectedIcon: Icon(Icons.verified_user),
-            label: 'Setup',
           ),
           NavigationDestination(
             icon: Icon(Icons.settings_outlined),

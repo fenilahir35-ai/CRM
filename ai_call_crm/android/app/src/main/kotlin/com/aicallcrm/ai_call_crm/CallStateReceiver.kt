@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.CallLog
 import android.telephony.TelephonyManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
@@ -20,6 +21,7 @@ import androidx.work.Data
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -57,7 +59,48 @@ class CallStateReceiver : BroadcastReceiver() {
 
         when (stateStr) {
             TelephonyManager.EXTRA_STATE_RINGING -> {
+                val activeCallOffhook = CrmConfigStore.isCurrentlyOffhook(context) || prevState == "OFFHOOK"
+                if (activeCallOffhook) {
+                    // SECOND / BUSY INCOMING CALL (call waiting) — do NOT overwrite Call A state!
+                    val activeDigits = CrmApiClient.normalizePhoneDigits(CrmConfigStore.getLastNumber(context))
+                    val secondRaw = number.ifBlank { queryLatestCallLogNumber(context) }
+                    val secondDigits = CrmApiClient.normalizePhoneDigits(secondRaw)
+                    if (secondRaw.isNotBlank() && secondDigits != activeDigits) {
+                        CrmConfigStore.setBusyCallerNumber(context, secondRaw)
+                        Log.i("CallStateReceiver", "Busy/waiting second call detected from $secondRaw during active call")
+                        val appCtx = context.applicationContext
+                        thread {
+                            try { Thread.sleep(2000) } catch (_: Exception) {}
+                            if (!CrmConfigStore.isBusyWaEnabled(appCtx)) return@thread
+                            val finalRaw = CrmConfigStore.getBusyCallerNumber(appCtx).ifBlank { secondRaw }
+                            val digits = CrmApiClient.normalizePhoneDigits(finalRaw)
+                            if (digits.isBlank() || digits == activeDigits) return@thread
+                            val lookup = CrmApiClient.lookupLeadByPhone(appCtx, finalRaw, autoCreate = false)
+                            val isRegistered = lookup?.optBoolean("registered", false) == true
+                            val lead = lookup?.optJSONObject("lead")
+                            if (CrmConfigStore.isPopupOnlyRegistered(appCtx) && (!isRegistered || lead == null)) {
+                                return@thread
+                            }
+                            if (lead?.optBoolean("is_personal_or_spam", false) == true) return@thread
+                            val leadName = lead?.optString("name", "")?.takeIf {
+                                it.isNotBlank() && it != "Unknown Caller"
+                            }
+                            if (CrmConfigStore.canSendMissedWa(appCtx, digits)) {
+                                CrmConfigStore.markMissedWaSent(appCtx, digits)
+                                handleMissedCallWhatsApp(appCtx, finalRaw, digits, leadName, isBusy = true)
+                            } else {
+                                Log.i("CallStateReceiver", "Busy-call WA duplicate broadcast debounced (2s) for $digits")
+                            }
+                        }
+                    }
+                    return
+                }
+
                 CrmConfigStore.setLastCallState(context, "RINGING")
+                CrmConfigStore.setWasRinging(context, true)
+                CrmConfigStore.setWasOffhook(context, false)
+                CrmConfigStore.setCurrentlyOffhook(context, false)
+                CrmConfigStore.setBusyCallerNumber(context, "")
                 CrmConfigStore.setLastDirection(context, "incoming")
                 CrmConfigStore.setCallStartedAt(context, System.currentTimeMillis())
 
@@ -66,29 +109,20 @@ class CallStateReceiver : BroadcastReceiver() {
                 }
                 if (number.isNotBlank()) {
                     CrmConfigStore.setLastNumber(context, number)
-                    CrmConfigStore.updateSyncStatus(
-                        context,
-                        lastCall = "Incoming: $number",
-                        status = "Ringing (fetching lead...)",
-                        error = ""
-                    )
-                    triggerOverlayForPhone(context.applicationContext, number, "sim_call")
-                } else {
-                    CrmConfigStore.updateSyncStatus(
-                        context,
-                        lastCall = "Incoming (hidden number)",
-                        status = "Waiting for CallLog",
-                        error = "Broadcast number empty. Ensure READ_CALL_LOG permission is granted."
-                    )
+                    triggerOverlayForPhone(context.applicationContext, number)
                 }
+                // STRICT REGISTERED-ONLY: never show a blank/placeholder popup for unknown numbers
             }
 
             TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                val cameFromRing = CrmConfigStore.wasRinging(context) || prevState == "RINGING"
                 CrmConfigStore.setLastCallState(context, "OFFHOOK")
+                CrmConfigStore.setWasOffhook(context, true)
+                CrmConfigStore.setCurrentlyOffhook(context, true)
                 if (CrmConfigStore.getCallStartedAt(context) == 0L) {
                     CrmConfigStore.setCallStartedAt(context, System.currentTimeMillis())
                 }
-                if (prevState != "RINGING") {
+                if (!cameFromRing) {
                     CrmConfigStore.setLastDirection(context, "outgoing")
                 }
                 if (number.isBlank()) {
@@ -99,6 +133,18 @@ class CallStateReceiver : BroadcastReceiver() {
                 if (number.isNotBlank()) {
                     CrmConfigStore.setLastNumber(context, number)
                 }
+
+                // Start automatic in-app call recording when call connects (OFFHOOK)
+                val recNumber = number.ifBlank { CrmConfigStore.getLastNumber(context) }
+                val recIntent = Intent(context, CallRecordingService::class.java).apply {
+                    action = CallRecordingService.ACTION_START
+                    putExtra(CallRecordingService.EXTRA_PHONE, recNumber)
+                    putExtra(CallRecordingService.EXTRA_DIRECTION, CrmConfigStore.getLastDirection(context))
+                    putExtra(CallRecordingService.EXTRA_STARTED_AT, CrmConfigStore.getCallStartedAt(context))
+                }
+                try {
+                    ContextCompat.startForegroundService(context, recIntent)
+                } catch (_: Exception) {}
             }
 
             TelephonyManager.EXTRA_STATE_IDLE -> {
@@ -106,18 +152,41 @@ class CallStateReceiver : BroadcastReceiver() {
                 val startedAt = CrmConfigStore.getCallStartedAt(context).let {
                     if (it > 0L) it else endedAt - 30_000L
                 }
+                val wasRinging = CrmConfigStore.wasRinging(context) || prevState == "RINGING"
+                val wasOffhook = CrmConfigStore.wasOffhook(context) || prevState == "OFFHOOK"
                 var lastNumber = number
                     .ifBlank { CrmConfigStore.getLastNumber(context) }
                     .ifBlank { queryLatestCallLogNumber(context) }
                 val direction = CrmConfigStore.getLastDirection(context)
                 val durationSec = ((endedAt - startedAt) / 1000L).toInt().coerceAtLeast(0)
 
+                // Reset persisted state cleanly
+                CrmConfigStore.setLastCallState(context, "IDLE")
+                CrmConfigStore.setWasRinging(context, false)
+                CrmConfigStore.setWasOffhook(context, false)
+                CrmConfigStore.setCurrentlyOffhook(context, false)
+                CrmConfigStore.setBusyCallerNumber(context, "")
+                CrmConfigStore.setCallStartedAt(context, 0L)
+
                 // Always stop overlay safely on IDLE
                 try {
                     context.stopService(Intent(context, CallOverlayService::class.java))
                 } catch (_: Exception) {}
 
-                if (prevState == "RINGING") {
+                // Stop automatic in-app recording safely (triggers upload attached to same call log)
+                if (wasOffhook) {
+                    val stopRecIntent = Intent(context, CallRecordingService::class.java).apply {
+                        action = CallRecordingService.ACTION_STOP
+                        putExtra(CallRecordingService.EXTRA_PHONE, lastNumber)
+                        putExtra(CallRecordingService.EXTRA_DIRECTION, direction)
+                        putExtra(CallRecordingService.EXTRA_CALL_LOG_ID, CrmConfigStore.getLastCallLogId(context))
+                    }
+                    try {
+                        context.startService(stopRecIntent)
+                    } catch (_: Exception) {}
+                }
+
+                if (wasRinging && !wasOffhook) {
                     val initialNumber = lastNumber
                     val appCtx = context.applicationContext
                     CrmConfigStore.updateSyncStatus(
@@ -143,11 +212,20 @@ class CallStateReceiver : BroadcastReceiver() {
                             return@thread
                         }
 
-                        // Look up lead first so personal/spam numbers are skipped
-                        val lookup = CrmApiClient.lookupLeadByPhone(appCtx, missedNumber, autoCreate = true)
+                        // STRICT RULE: Only handle registered CRM contacts (never auto-create)
+                        val lookup = CrmApiClient.lookupLeadByPhone(appCtx, missedNumber, autoCreate = false)
+                        val isRegistered = lookup?.optBoolean("registered", false) == true
                         val lead = lookup?.optJSONObject("lead")
-                        val isSpam = lead?.optBoolean("is_personal_or_spam", false) == true
-                        val leadName = lead?.optString("name", "")?.takeIf {
+                        if (!isRegistered || lead == null) {
+                            CrmConfigStore.updateSyncStatus(
+                                appCtx,
+                                status = "Ignored unregistered missed call",
+                                error = ""
+                            )
+                            return@thread
+                        }
+                        val isSpam = lead.optBoolean("is_personal_or_spam", false)
+                        val leadName = lead.optString("name", "").takeIf {
                             it.isNotBlank() && it != "Unknown Caller"
                         }
 
@@ -161,15 +239,16 @@ class CallStateReceiver : BroadcastReceiver() {
                                 CrmConfigStore.markMissedWaSent(appCtx, digits)
                                 handleMissedCallWhatsApp(appCtx, missedNumber, digits, leadName)
                             } else {
+                                Log.i("CallStateReceiver", "Missed-call WA duplicate broadcast debounced (2s) for $digits")
                                 CrmConfigStore.updateSyncStatus(
                                     appCtx,
-                                    status = "Missed-call WA skipped (10m cooldown)",
+                                    status = "Duplicate call broadcast debounced",
                                     error = ""
                                 )
                             }
                         }
                     }
-                } else if (prevState == "OFFHOOK") {
+                } else if (wasOffhook) {
                     if (lastNumber.isBlank()) {
                         lastNumber = queryLatestCallLogNumber(context)
                     }
@@ -180,13 +259,26 @@ class CallStateReceiver : BroadcastReceiver() {
                         error = ""
                     )
                     if (lastNumber.isNotBlank() && durationSec > 0) {
-                        showPostCallCheckInNotification(context, lastNumber)
                         val appCtx = context.applicationContext
                         val callNumber = lastNumber
                         thread {
+                            // STRICT RULE: Only log & scan recordings for registered CRM contacts
+                            val lookup = CrmApiClient.lookupLeadByPhone(appCtx, callNumber, autoCreate = false)
+                            val isRegistered = lookup?.optBoolean("registered", false) == true
+                            val lead = lookup?.optJSONObject("lead")
+                            if (!isRegistered || lead == null || lead.optBoolean("is_personal_or_spam", false)) {
+                                CrmConfigStore.updateSyncStatus(
+                                    appCtx,
+                                    status = "Ignored unregistered call",
+                                    error = ""
+                                )
+                                return@thread
+                            }
+                            showPostCallCheckInNotification(appCtx, callNumber)
                             val callLogId = CrmApiClient.logCallEvent(
                                 appCtx, callNumber, direction, durationSec, "sim_call"
                             )
+                            CrmConfigStore.setLastCallLogId(appCtx, callLogId ?: "")
                             enqueueRecordingUpload(
                                 appCtx, callNumber, direction, durationSec, startedAt, endedAt, callLogId
                             )
@@ -206,8 +298,15 @@ class CallStateReceiver : BroadcastReceiver() {
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) return ""
         return try {
-            val selection = if (missedOnly) "${CallLog.Calls.TYPE} = ?" else null
-            val selArgs = if (missedOnly) arrayOf(CallLog.Calls.MISSED_TYPE.toString()) else null
+            val selection = if (missedOnly) {
+                "${CallLog.Calls.TYPE} IN (?, ?)"
+            } else null
+            val selArgs = if (missedOnly) {
+                arrayOf(
+                    CallLog.Calls.MISSED_TYPE.toString(),
+                    CallLog.Calls.REJECTED_TYPE.toString()
+                )
+            } else null
             val cursor = ctx.contentResolver.query(
                 CallLog.Calls.CONTENT_URI,
                 arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.DATE),
@@ -225,33 +324,51 @@ class CallStateReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun triggerOverlayForPhone(ctx: Context, rawPhone: String, source: String) {
-        thread {
-            val result = CrmApiClient.lookupLeadByPhone(ctx, rawPhone, autoCreate = true)
-            if (result == null) {
-                CrmConfigStore.updateSyncStatus(
-                    ctx,
-                    status = "Overlay lookup failed",
-                    error = "Could not reach backend for $rawPhone"
-                )
-                return@thread
-            }
-            val lead = result.optJSONObject("lead") ?: return@thread
-            if (lead.optBoolean("is_personal_or_spam", false)) {
-                return@thread
-            }
-            val collision = result.optString("collision_warning", "")
+    private fun showOverlayCard(ctx: Context, phone: String, lead: JSONObject, collision: String = "", token: Long = CallOverlayService.activeCallToken) {
+        val showIntent = Intent(ctx, CallOverlayService::class.java).apply {
+            action = CallOverlayService.ACTION_SHOW
+            putExtra(CallOverlayService.EXTRA_PHONE, phone)
+            putExtra(CallOverlayService.EXTRA_LEAD_JSON, lead.toString())
+            putExtra(CallOverlayService.EXTRA_COLLISION, collision)
+            putExtra(CallOverlayService.EXTRA_CALL_TOKEN, token)
+        }
+        try {
+            ContextCompat.startForegroundService(ctx, showIntent)
+        } catch (_: Exception) {}
+    }
 
-            val showIntent = Intent(ctx, CallOverlayService::class.java).apply {
-                action = CallOverlayService.ACTION_SHOW
-                putExtra(CallOverlayService.EXTRA_PHONE, rawPhone)
-                putExtra(CallOverlayService.EXTRA_LEAD_JSON, lead.toString())
-                putExtra(CallOverlayService.EXTRA_COLLISION, collision)
-                putExtra(CallOverlayService.EXTRA_SOURCE, source)
+    private fun triggerOverlayForPhone(ctx: Context, rawPhone: String) {
+        val callToken = ++CallOverlayService.activeCallToken
+
+        // STEP 1: Cache-first instant render (~0ms) ONLY for registered, non-spam leads
+        val cachedLead = CrmConfigStore.getCachedLeadByPhone(ctx, rawPhone)
+        if (cachedLead != null &&
+            cachedLead.optString("id", "").isNotBlank() &&
+            !cachedLead.optBoolean("is_personal_or_spam", false)
+        ) {
+            showOverlayCard(ctx, rawPhone, cachedLead, token = callToken)
+        }
+        // STRICT REGISTERED-ONLY: if NOT found in cache, show ZERO popup until backend confirms!
+
+        // STEP 2: Background live refresh (3s connect / 4s read)
+        thread {
+            val result = CrmApiClient.lookupLeadByPhone(ctx, rawPhone, autoCreate = false)
+            // Ignore stale response if another call arrived meanwhile
+            if (callToken != CallOverlayService.activeCallToken) return@thread
+
+            val isRegistered = result?.optBoolean("registered", false) == true
+            val lead = result?.optJSONObject("lead")
+            if (!isRegistered || lead == null || lead.optBoolean("is_personal_or_spam", false)) {
+                // Ensure no popup is shown for unregistered, spam, or failed lookups
+                try {
+                    ctx.stopService(Intent(ctx, CallOverlayService::class.java))
+                } catch (_: Exception) {}
+                return@thread
             }
-            try {
-                ContextCompat.startForegroundService(ctx, showIntent)
-            } catch (_: Exception) {}
+
+            CrmConfigStore.upsertCachedLead(ctx, lead)
+            val collision = result.optString("collision_warning", "")
+            showOverlayCard(ctx, rawPhone, lead, collision, token = callToken)
         }
     }
 
@@ -303,16 +420,54 @@ class CallStateReceiver : BroadcastReceiver() {
         ctx: Context,
         phone: String,
         digits: String,
-        leadName: String?
+        leadName: String?,
+        isBusy: Boolean = false
     ) {
         val displayLabel = leadName ?: phone
-        val template = CrmConfigStore.getMissedWaTemplate(ctx)
+        val company = CrmConfigStore.getCompanyName(ctx).trim().ifBlank { "FireVy Co." }
+        val rawTemplate = if (isBusy) {
+            CrmConfigStore.getBusyWaTemplate(ctx)
+        } else {
+            CrmConfigStore.getMissedWaTemplate(ctx)
+        }
+        val template = rawTemplate
             .replace("{{name}}", leadName ?: "there")
-            .replace("{{company_name}}", CrmConfigStore.getCompanyName(ctx))
+            .replace("{{company_name}}", company)
+            .replace(Regex("\\s+-\\s*$"), "")
+            .trim()
+
+        // TIER 1: 100% silent background send via backend WhatsApp Cloud API (zero screen flash!)
+        val sentSilently = CrmApiClient.sendAutoWhatsapp(
+            ctx = ctx,
+            phone = digits,
+            type = if (isBusy) "busy" else "missed",
+            message = template
+        )
+        ensureAlertsChannel(ctx)
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (sentSilently) {
+            nm.notify(
+                (System.currentTimeMillis() % 100000).toInt(),
+                NotificationCompat.Builder(ctx, ALERTS_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_dialog_email)
+                    .setContentTitle(if (isBusy) "Busy WhatsApp sent to $displayLabel" else "WhatsApp sent to $displayLabel")
+                    .setContentText(template)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setAutoCancel(true)
+                    .build()
+            )
+            CrmConfigStore.updateSyncStatus(
+                ctx,
+                status = if (isBusy) "Silently sent busy WA to $displayLabel" else "Silently sent missed WA to $displayLabel",
+                error = ""
+            )
+            return
+        }
+
+        // TIER 2 FALLBACK: Notification + Accessibility auto-send (when Cloud API env vars are not set yet)
         val waUrl = "https://wa.me/$digits?text=${URLEncoder.encode(template, "UTF-8")}"
 
-        // Mode A (Default): Always post instant notification with "Send WhatsApp" button
-        ensureAlertsChannel(ctx)
+        // Instant high-priority notification with one-tap "Send WhatsApp" button
         val waIntent = Intent(Intent.ACTION_VIEW, Uri.parse(waUrl)).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
@@ -323,12 +478,16 @@ class CallStateReceiver : BroadcastReceiver() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifTitle = if (isBusy) {
+            "Busy WhatsApp reply for $displayLabel"
+        } else {
+            "Missed call from $displayLabel"
+        }
         nm.notify(
             (System.currentTimeMillis() % 100000).toInt(),
             NotificationCompat.Builder(ctx, ALERTS_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.sym_call_missed)
-                .setContentTitle("Missed call from $displayLabel")
+                .setContentTitle(notifTitle)
                 .setContentText("Tap Send WhatsApp to reply instantly")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
@@ -336,14 +495,13 @@ class CallStateReceiver : BroadcastReceiver() {
                 .addAction(android.R.drawable.ic_dialog_email, "Send WhatsApp", pi)
                 .build()
         )
-
-        // Mode B (Optional): Auto-open WhatsApp & trigger Accessibility one-shot Send
+        // Mode B (Auto-Send via Accessibility Service when enabled)
         if (CrmConfigStore.isMissedWaAutoSendEnabled(ctx)) {
             val preferredPkg = CrmConfigStore.getWhatsappPackage(ctx)
             val fallbackPkg = if (preferredPkg == "com.whatsapp.w4b") "com.whatsapp" else "com.whatsapp.w4b"
-            CrmConfigStore.armPendingWaAutoSend(ctx, digits)
+            CrmConfigStore.armPendingWaAutoSend(ctx, digits, template)
             val targetIntent = Intent(Intent.ACTION_VIEW, Uri.parse(waUrl)).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 setPackage(preferredPkg)
             }
             try {
@@ -356,7 +514,7 @@ class CallStateReceiver : BroadcastReceiver() {
                     CrmConfigStore.clearPendingWaAutoSend(ctx)
                     CrmConfigStore.updateSyncStatus(
                         ctx,
-                        status = "Missed-call WA auto-open failed",
+                        status = if (isBusy) "Busy WA auto-open failed" else "Missed-call WA auto-open failed",
                         error = e2.message ?: e1.message ?: "WhatsApp not available"
                     )
                 }
@@ -364,7 +522,7 @@ class CallStateReceiver : BroadcastReceiver() {
         }
         CrmConfigStore.updateSyncStatus(
             ctx,
-            status = "Missed-call WA ready for $displayLabel",
+            status = if (isBusy) "Busy WA ready for $displayLabel" else "Missed-call WA ready for $displayLabel",
             error = ""
         )
     }

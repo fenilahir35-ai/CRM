@@ -52,7 +52,46 @@ function resolveAudioMeta(filename, mimetype) {
   return { filename: safeName, contentType: normalizedMime };
 }
 
-async function transcribeWithGroq(buffer, filename, mimetype, glossaryTerms) {
+const HALLUCINATION_PATTERNS = [
+  /^thank\s+you\.?!*$/i,
+  /^thanks(\s+a\s+lot)?\.?!*$/i,
+  /^thanks?\s+for\s+watching\.?!*$/i,
+  /^thank\s+you\s+for\s+watching\.?!*$/i,
+  /^subtitles?\s+by\b/i,
+  /^you\.?!*$/i,
+  /^[\s.,!?\-—…]+$/,
+  /^bye\.?!*$/i,
+  /^okay\.?!*$/i,
+  /^ok\.?!*$/i,
+];
+
+function isHallucinationText(rawText) {
+  const cleaned = String(rawText || '').trim();
+  if (!cleaned || cleaned.length < 3) return true;
+  if (HALLUCINATION_PATTERNS.some((re) => re.test(cleaned))) return true;
+  // Strip speaker labels if any and check again
+  const stripped = cleaned.replace(/^(staff|client|you|me|agent|speaker\s*\d+)\s*:\s*/gi, '').trim();
+  if (!stripped || HALLUCINATION_PATTERNS.some((re) => re.test(stripped))) return true;
+  // Detect pure 1-3 word repetition loops (e.g. "thank you thank you thank you")
+  const words = stripped.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(Boolean);
+  if (words.length >= 2 && new Set(words).size <= 2 && words.length <= 10) {
+    if (words.every((w) => ['thank', 'you', 'thanks', 'ok', 'okay', 'um', 'uh', 'bye'].includes(w))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeWhisperLanguage(language) {
+  const code = String(language || '').trim().toLowerCase();
+  if (['en', 'hi', 'gu'].includes(code)) return code;
+  if (code.startsWith('english')) return 'en';
+  if (code.startsWith('hindi')) return 'hi';
+  if (code.startsWith('gujarati')) return 'gu';
+  return '';
+}
+
+async function transcribeWithGroq(buffer, filename, mimetype, glossaryTerms, language = '') {
   const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) {
     const err = new Error('GROQ_API_KEY is missing in crm_backend/.env');
@@ -61,6 +100,7 @@ async function transcribeWithGroq(buffer, filename, mimetype, glossaryTerms) {
   }
   const meta = resolveAudioMeta(filename, mimetype);
   const prompt = buildGlossaryPrompt(glossaryTerms);
+  const langCode = normalizeWhisperLanguage(language);
   const models = ['whisper-large-v3-turbo', 'whisper-large-v3'];
   let lastError = null;
 
@@ -76,6 +116,9 @@ async function transcribeWithGroq(buffer, filename, mimetype, glossaryTerms) {
       form.append('response_format', 'verbose_json');
       form.append('temperature', '0');
       form.append('prompt', prompt);
+      if (langCode) {
+        form.append('language', langCode);
+      }
 
       const response = await axios.post(GROQ_STT_URL, form, {
         headers: {
@@ -88,16 +131,38 @@ async function transcribeWithGroq(buffer, filename, mimetype, glossaryTerms) {
       });
 
       const data = response.data || {};
-      const text = String(data.text || '').trim();
-      if (!text) {
-        const err = new Error('Groq Whisper returned an empty transcript. Ensure the recording contains audible speech.');
-        err.status = 422;
-        throw err;
+      const segments = Array.isArray(data.segments) ? data.segments : [];
+      let text = '';
+      if (segments.length) {
+        // Drop silent / high no_speech_prob segments and hallucinated filler phrases
+        const kept = segments
+          .filter((seg) => {
+            const noSpeech = Number(seg.no_speech_prob ?? 0);
+            const segText = String(seg.text || '').trim();
+            if (noSpeech > 0.6) return false;
+            if (!segText || isHallucinationText(segText)) return false;
+            return true;
+          })
+          .map((seg) => String(seg.text || '').trim());
+        text = kept.join(' ').trim();
+      } else {
+        const raw = String(data.text || '').trim();
+        text = isHallucinationText(raw) ? '' : raw;
+      }
+
+      if (!text || isHallucinationText(text)) {
+        return {
+          transcript: '',
+          language: data.language || 'en',
+          provider: `groq:${model}`,
+          silent: true,
+        };
       }
       return {
         transcript: text,
         language: data.language || 'mixed',
         provider: `groq:${model}`,
+        silent: false,
       };
     } catch (err) {
       const detail = err.response?.data?.error?.message || err.message;
@@ -219,6 +284,7 @@ async function transcribeAudio({
   mimetype,
   providerOverride,
   glossaryTerms = [],
+  language = '',
 }) {
   const provider = String(
     providerOverride || process.env.STT_PROVIDER || 'groq'
@@ -260,7 +326,7 @@ async function transcribeAudio({
   if (provider === 'assemblyai') {
     return transcribeWithAssemblyAI(buffer);
   }
-  return transcribeWithGroq(buffer, filename, mimetype, glossaryTerms);
+  return transcribeWithGroq(buffer, filename, mimetype, glossaryTerms, language);
 }
 
-module.exports = { transcribeAudio, getMockTranscript };
+module.exports = { transcribeAudio, getMockTranscript, isHallucinationText };

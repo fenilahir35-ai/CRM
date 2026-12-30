@@ -28,20 +28,33 @@ Return ONLY a valid JSON object with this EXACT schema (no markdown fences, no c
   "suggested_stage": "New|Contacted|Quotation Sent|Negotiation|Won|Lost",
   "next_action": "Concrete next step with deadline if mentioned",
   "language": "en|hi|gu|mixed",
-  "speaker_transcript": "Staff: ...\nClient: ..."
+  "speaker_transcript": "Staff: ...\nClient: ...",
+  "project_action": "match_existing|create_new_project|general",
+  "matched_project_id": "",
+  "suggested_new_project_title": ""
 }
 Rules:
 - deal_value must be a number in INR (0 if not mentioned). Parse "45k" as 45000, "1.5 lakh" as 150000.
 - summary_bullets, requirements, pain_points must always be arrays of strings.
+- If NO specific promise/quote was made, return "" (empty string) for last_promise — NEVER write "None" or "No specific promise".
+- Compare the conversation against Existing Client Projects (if provided):
+  - Use "match_existing" + matched_project_id ONLY if clearly discussing that existing project.
+  - Use "create_new_project" + concise 2-5 word suggested_new_project_title if clearly discussing a DIFFERENT/NEW project topic.
+  - Use "general" if brief greeting/check-in with no project topic.
 - If speaker labels are missing in the input, infer Staff vs Client in speaker_transcript.`;
 
-function buildUserPrompt(transcript, glossaryTerms = [], source = 'sim_call') {
+function buildUserPrompt(transcript, glossaryTerms = [], source = 'sim_call', existingProjects = []) {
   const glossaryBlock = glossaryTerms.length
     ? `\nBusiness glossary (use to interpret jargon accurately):\n${glossaryTerms
         .map((g) => `- ${g.term}: ${g.meaning}`)
         .join('\n')}\n`
     : '';
-  return `Interaction source: ${source}${glossaryBlock}\nTranscript / Message:\n${transcript}`;
+  const projectsBlock = existingProjects.length
+    ? `\nExisting Client Projects:\n${existingProjects
+        .map((p) => `- id: ${p.id} | title: "${p.title}" | status: ${p.status} | summary: ${String(p.summary || '').slice(0, 120)}`)
+        .join('\n')}\n`
+    : '\nExisting Client Projects: none yet.\n';
+  return `Interaction source: ${source}${glossaryBlock}${projectsBlock}\nTranscript / Message:\n${transcript}`;
 }
 
 function extractJsonObject(rawText) {
@@ -75,13 +88,27 @@ function normalizeAiResult(parsed, fallbackTranscript = '') {
       : parsed.deal_value
   );
 
+  const rawPromise = String(parsed.last_promise || '').trim();
+  const cleanPromise =
+    !rawPromise ||
+    /^(none|n\/a|na|no specific promise|no promise|nil|-|null)$/i.test(rawPromise) ||
+    /no\s+(specific\s+)?(promise|quote|commitment)/i.test(rawPromise) ||
+    /not\s+mentioned/i.test(rawPromise)
+      ? ''
+      : rawPromise;
+
+  const validActions = ['match_existing', 'create_new_project', 'general'];
+  const projectAction = validActions.includes(parsed.project_action)
+    ? parsed.project_action
+    : 'general';
+
   return {
     summary_bullets: toArray(parsed.summary_bullets).slice(0, 6),
     project_overview: String(parsed.project_overview || '').trim(),
     requirements: toArray(parsed.requirements),
     pain_points: toArray(parsed.pain_points),
     deal_value: Number.isFinite(numVal) && numVal >= 0 ? numVal : 0,
-    last_promise: String(parsed.last_promise || '').trim(),
+    last_promise: cleanPromise,
     sentiment: VALID_SENTIMENTS.includes(parsed.sentiment)
       ? parsed.sentiment
       : 'Warm',
@@ -96,6 +123,9 @@ function normalizeAiResult(parsed, fallbackTranscript = '') {
     speaker_transcript: String(
       parsed.speaker_transcript || fallbackTranscript || ''
     ).trim(),
+    project_action: projectAction,
+    matched_project_id: String(parsed.matched_project_id || '').trim(),
+    suggested_new_project_title: String(parsed.suggested_new_project_title || '').trim(),
   };
 }
 
@@ -165,7 +195,7 @@ function buildMockAiAnalysis(transcript) {
   };
 }
 
-async function callGemini(transcript, glossaryTerms, source) {
+async function callGemini(transcript, glossaryTerms, source, existingProjects = []) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY_MISSING');
@@ -182,7 +212,7 @@ async function callGemini(transcript, glossaryTerms, source) {
   });
 
   const result = await model.generateContent(
-    buildUserPrompt(transcript, glossaryTerms, source)
+    buildUserPrompt(transcript, glossaryTerms, source, existingProjects)
   );
   const text = result.response.text();
   const parsed = extractJsonObject(text);
@@ -192,7 +222,7 @@ async function callGemini(transcript, glossaryTerms, source) {
   };
 }
 
-async function callGroqLlm(transcript, glossaryTerms, source) {
+async function callGroqLlm(transcript, glossaryTerms, source, existingProjects = []) {
   const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) {
     throw new Error('GROQ_API_KEY_MISSING');
@@ -206,7 +236,7 @@ async function callGroqLlm(transcript, glossaryTerms, source) {
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: buildUserPrompt(transcript, glossaryTerms, source) },
+        { role: 'user', content: buildUserPrompt(transcript, glossaryTerms, source, existingProjects) },
       ],
     },
     {
@@ -230,6 +260,7 @@ async function analyzeTranscript({
   source = 'sim_call',
   providerOverride,
   glossaryTerms = [],
+  existingProjects = [],
 }) {
   const cleanTranscript = String(transcript || '').trim();
   if (!cleanTranscript) {
@@ -262,9 +293,9 @@ async function analyzeTranscript({
 
     try {
       if (provider === 'gemini') {
-        return await callGemini(cleanTranscript, glossaryTerms, source);
+        return await callGemini(cleanTranscript, glossaryTerms, source, existingProjects);
       }
-      return await callGroqLlm(cleanTranscript, glossaryTerms, source);
+      return await callGroqLlm(cleanTranscript, glossaryTerms, source, existingProjects);
     } catch (err) {
       lastError = err;
       const status = err.response?.status || err.status;

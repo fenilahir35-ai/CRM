@@ -16,14 +16,22 @@ object CrmConfigStore {
     private const val KEY_WHATSAPP_OVERLAY = "whatsapp_overlay_enabled"
     private const val KEY_MISSED_WA_TEMPLATE = "missed_wa_template"
     private const val KEY_MISSED_WA_ENABLED = "missed_wa_enabled"
+    private const val KEY_BUSY_WA_TEMPLATE = "busy_wa_template"
+    private const val KEY_BUSY_WA_ENABLED = "busy_wa_enabled"
     private const val KEY_MISSED_WA_AUTO_SEND = "missed_wa_auto_send"
     private const val KEY_WHATSAPP_PACKAGE = "whatsapp_package"
     private const val KEY_PENDING_WA_PHONE = "pending_wa_phone"
+    private const val KEY_PENDING_WA_TEXT = "pending_wa_text"
     private const val KEY_PENDING_WA_AUTO_SEND_AT = "pending_wa_auto_send_at"
+    private const val KEY_POPUP_ONLY_REGISTERED = "popup_only_registered"
     private const val KEY_WA_COOLDOWN_JSON = "wa_cooldown_json"
     private const val KEY_COMPANY_NAME = "company_name"
 
     private const val KEY_LAST_STATE = "last_call_state"
+    private const val KEY_WAS_RINGING = "was_ringing"
+    private const val KEY_WAS_OFFHOOK = "was_offhook"
+    private const val KEY_IS_CURRENTLY_OFFHOOK = "is_currently_offhook"
+    private const val KEY_BUSY_CALLER_NUMBER = "busy_caller_number"
     private const val KEY_LAST_NUMBER = "last_call_number"
     private const val KEY_LAST_DIRECTION = "last_call_direction"
     private const val KEY_CALL_STARTED_AT = "call_started_at"
@@ -37,6 +45,9 @@ object CrmConfigStore {
     private const val KEY_SYNC_LAST_STATUS = "sync_last_status"
     private const val KEY_SYNC_LAST_ERROR = "sync_last_error"
     private const val KEY_SYNC_UPDATED_AT = "sync_updated_at"
+    private const val KEY_CACHED_LEADS_MAP = "cached_leads_by_phone_json"
+    private const val KEY_LAST_CALL_LOG_ID = "last_call_log_id"
+    private const val KEY_UPLOADED_HASHES = "uploaded_audio_hashes_json"
 
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -73,8 +84,20 @@ object CrmConfigStore {
     fun getMissedWaTemplate(ctx: Context): String =
         prefs(ctx).getString(
             KEY_MISSED_WA_TEMPLATE,
-            "Hi! Sorry I missed your call. I'll call you back shortly. You can reply here."
-        ) ?: "Hi! Sorry I missed your call. I'll call you back shortly."
+            "Hello, sorry we missed your call. We will get back to you soon. - FireVy Co."
+        ) ?: "Hello, sorry we missed your call. We will get back to you soon. - FireVy Co."
+
+    fun getBusyWaTemplate(ctx: Context): String =
+        prefs(ctx).getString(
+            KEY_BUSY_WA_TEMPLATE,
+            "Hello, we are currently busy on another call. We will contact you soon. - FireVy Co."
+        ) ?: "Hello, we are currently busy on another call. We will contact you soon. - FireVy Co."
+
+    fun isBusyWaEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_BUSY_WA_ENABLED, true)
+
+    fun isPopupOnlyRegistered(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_POPUP_ONLY_REGISTERED, false)
 
     fun isMissedWaEnabled(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_MISSED_WA_ENABLED, true)
@@ -85,10 +108,11 @@ object CrmConfigStore {
     fun getWhatsappPackage(ctx: Context): String =
         prefs(ctx).getString(KEY_WHATSAPP_PACKAGE, "com.whatsapp") ?: "com.whatsapp"
 
-    fun armPendingWaAutoSend(ctx: Context, digits: String) {
+    fun armPendingWaAutoSend(ctx: Context, digits: String, text: String = "") {
         prefs(ctx).edit()
             .putString(KEY_PENDING_WA_PHONE, digits)
-            .putLong(KEY_PENDING_WA_AUTO_SEND_AT, System.currentTimeMillis() + 20_000L)
+            .putString(KEY_PENDING_WA_TEXT, text)
+            .putLong(KEY_PENDING_WA_AUTO_SEND_AT, System.currentTimeMillis() + 30_000L)
             .apply()
     }
 
@@ -106,17 +130,18 @@ object CrmConfigStore {
     fun clearPendingWaAutoSend(ctx: Context) {
         prefs(ctx).edit()
             .putString(KEY_PENDING_WA_PHONE, "")
+            .putString(KEY_PENDING_WA_TEXT, "")
             .putLong(KEY_PENDING_WA_AUTO_SEND_AT, 0L)
             .apply()
     }
 
-    /** 10-minute per-number cooldown guard */
+    /** 2-second duplicate-broadcast debounce only (NO 10-minute cooldown) */
     fun canSendMissedWa(ctx: Context, digits: String): Boolean {
         if (digits.isBlank()) return false
         val raw = prefs(ctx).getString(KEY_WA_COOLDOWN_JSON, "{}") ?: "{}"
         val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
         val last = obj.optLong(digits, 0L)
-        return (System.currentTimeMillis() - last) >= 10 * 60 * 1000L
+        return (System.currentTimeMillis() - last) >= 2_000L
     }
 
     fun markMissedWaSent(ctx: Context, digits: String) {
@@ -128,7 +153,7 @@ object CrmConfigStore {
     }
 
     fun getCompanyName(ctx: Context): String =
-        prefs(ctx).getString(KEY_COMPANY_NAME, "FireVy CRM") ?: "FireVy CRM"
+        prefs(ctx).getString(KEY_COMPANY_NAME, "FireVy Co.") ?: "FireVy Co."
 
     fun saveConfig(ctx: Context, map: Map<String, Any?>) {
         val editor = prefs(ctx).edit()
@@ -140,7 +165,10 @@ object CrmConfigStore {
         (map["whatsappOverlayEnabled"] as? Boolean)?.let { editor.putBoolean(KEY_WHATSAPP_OVERLAY, it) }
         (map["missedWaTemplate"] as? String)?.let { editor.putString(KEY_MISSED_WA_TEMPLATE, it) }
         (map["missedWaEnabled"] as? Boolean)?.let { editor.putBoolean(KEY_MISSED_WA_ENABLED, it) }
+        (map["busyWaTemplate"] as? String)?.let { editor.putString(KEY_BUSY_WA_TEMPLATE, it) }
+        (map["busyWaEnabled"] as? Boolean)?.let { editor.putBoolean(KEY_BUSY_WA_ENABLED, it) }
         (map["missedWaAutoSend"] as? Boolean)?.let { editor.putBoolean(KEY_MISSED_WA_AUTO_SEND, it) }
+        (map["popupOnlyRegistered"] as? Boolean)?.let { editor.putBoolean(KEY_POPUP_ONLY_REGISTERED, it) }
         (map["whatsappPackage"] as? String)?.let { editor.putString(KEY_WHATSAPP_PACKAGE, it) }
         (map["companyName"] as? String)?.let { editor.putString(KEY_COMPANY_NAME, it) }
         (map["trackingEnabled"] as? Boolean)?.let { editor.putBoolean(KEY_TRACKING_ENABLED, it) }
@@ -153,6 +181,18 @@ object CrmConfigStore {
     fun setLastCallState(ctx: Context, state: String) {
         prefs(ctx).edit().putString(KEY_LAST_STATE, state).apply()
     }
+
+    fun wasRinging(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_WAS_RINGING, false)
+    fun setWasRinging(ctx: Context, v: Boolean) = prefs(ctx).edit().putBoolean(KEY_WAS_RINGING, v).apply()
+
+    fun wasOffhook(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_WAS_OFFHOOK, false)
+    fun setWasOffhook(ctx: Context, v: Boolean) = prefs(ctx).edit().putBoolean(KEY_WAS_OFFHOOK, v).apply()
+
+    fun isCurrentlyOffhook(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_IS_CURRENTLY_OFFHOOK, false)
+    fun setCurrentlyOffhook(ctx: Context, v: Boolean) = prefs(ctx).edit().putBoolean(KEY_IS_CURRENTLY_OFFHOOK, v).apply()
+
+    fun getBusyCallerNumber(ctx: Context): String = prefs(ctx).getString(KEY_BUSY_CALLER_NUMBER, "") ?: ""
+    fun setBusyCallerNumber(ctx: Context, number: String) = prefs(ctx).edit().putString(KEY_BUSY_CALLER_NUMBER, number).apply()
 
     fun getLastNumber(ctx: Context): String =
         prefs(ctx).getString(KEY_LAST_NUMBER, "") ?: ""
@@ -250,5 +290,56 @@ object CrmConfigStore {
 
     fun setPendingUploads(ctx: Context, arr: JSONArray) {
         prefs(ctx).edit().putString(KEY_PENDING_UPLOADS, arr.toString()).apply()
+    }
+
+    /** Instant local cache of registered leads keyed by normalized digits (and last 10 digits) */
+    fun saveLeadCacheJson(ctx: Context, jsonMapStr: String) {
+        prefs(ctx).edit().putString(KEY_CACHED_LEADS_MAP, jsonMapStr).apply()
+    }
+
+    fun getCachedLeadByPhone(ctx: Context, rawPhone: String): JSONObject? {
+        val raw = prefs(ctx).getString(KEY_CACHED_LEADS_MAP, "") ?: ""
+        if (raw.isBlank()) return null
+        val digits = CrmApiClient.normalizePhoneDigits(rawPhone)
+        val last10 = if (digits.length > 10) digits.takeLast(10) else digits
+        return try {
+            val map = JSONObject(raw)
+            map.optJSONObject(digits) ?: if (last10.isNotBlank()) map.optJSONObject(last10) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun upsertCachedLead(ctx: Context, lead: JSONObject) {
+        val phone = lead.optString("phone", "")
+        if (phone.isBlank()) return
+        val digits = CrmApiClient.normalizePhoneDigits(phone)
+        val last10 = if (digits.length > 10) digits.takeLast(10) else digits
+        val raw = prefs(ctx).getString(KEY_CACHED_LEADS_MAP, "{}") ?: "{}"
+        val map = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        if (digits.isNotBlank()) map.put(digits, lead)
+        if (last10.isNotBlank()) map.put(last10, lead)
+        prefs(ctx).edit().putString(KEY_CACHED_LEADS_MAP, map.toString()).apply()
+    }
+
+    fun getLastCallLogId(ctx: Context): String = prefs(ctx).getString(KEY_LAST_CALL_LOG_ID, "") ?: ""
+    fun setLastCallLogId(ctx: Context, id: String) = prefs(ctx).edit().putString(KEY_LAST_CALL_LOG_ID, id).apply()
+
+    fun hasUploadedHash(ctx: Context, hash: String): Boolean {
+        if (hash.isBlank()) return false
+        val raw = prefs(ctx).getString(KEY_UPLOADED_HASHES, "[]") ?: "[]"
+        return raw.contains("\"$hash\"")
+    }
+
+    fun markUploadedHash(ctx: Context, hash: String) {
+        if (hash.isBlank()) return
+        val raw = prefs(ctx).getString(KEY_UPLOADED_HASHES, "[]") ?: "[]"
+        val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
+        arr.put(hash)
+        // Keep last 50 hashes so SharedPreferences stays tiny
+        val trimmed = JSONArray()
+        val start = (arr.length() - 50).coerceAtLeast(0)
+        for (i in start until arr.length()) trimmed.put(arr.optString(i))
+        prefs(ctx).edit().putString(KEY_UPLOADED_HASHES, trimmed.toString()).apply()
     }
 }

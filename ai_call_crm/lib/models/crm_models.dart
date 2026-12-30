@@ -52,6 +52,112 @@ class UserModel {
       };
 }
 
+class LeadProjectModel {
+  final String id;
+  final String leadId;
+  final String title;
+  final String status; // upcoming | active | on_hold | completed | cancelled
+  final String stage;
+  final double dealValue;
+  final double? previousDealValue;
+  final String? summary;
+  final List<String> requirements;
+  final String? lastPromise;
+  final String? nextAction;
+  final String updatedAt;
+
+  LeadProjectModel({
+    required this.id,
+    required this.leadId,
+    required this.title,
+    required this.status,
+    required this.stage,
+    required this.dealValue,
+    this.previousDealValue,
+    this.summary,
+    this.requirements = const [],
+    this.lastPromise,
+    this.nextAction,
+    this.updatedAt = '',
+  });
+
+  bool get isActiveGroup =>
+      status == 'active' || status == 'upcoming' || status == 'on_hold';
+
+  factory LeadProjectModel.fromJson(Map<String, dynamic> j) {
+    // STRICT ISOLATION: never falls back to parent lead.requirements
+    final rawReqs = j['requirements'];
+    final reqs = rawReqs is List
+        ? rawReqs
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    return LeadProjectModel(
+      id: j['id']?.toString() ?? '',
+      leadId: j['lead_id']?.toString() ?? '',
+      title: j['title']?.toString() ?? 'Project',
+      status: j['status']?.toString() ?? 'active',
+      stage: j['stage']?.toString() ?? 'New',
+      dealValue: double.tryParse(j['deal_value']?.toString() ?? '0') ?? 0,
+      previousDealValue: j['previous_deal_value'] != null
+          ? double.tryParse(j['previous_deal_value'].toString())
+          : null,
+      summary: j['summary']?.toString(),
+      requirements: reqs,
+      lastPromise: j['last_promise']?.toString(),
+      nextAction: j['next_action']?.toString(),
+      updatedAt: j['updated_at']?.toString() ?? '',
+    );
+  }
+}
+
+class ProjectHistoryItem {
+  final String id;
+  final String title;
+  final String completedAt;
+  final String stage;
+  final double dealValue;
+  final String summary;
+  final String lastPromise;
+  final String nextAction;
+  final List<String> requirements;
+  final List<String> painPoints;
+  final String? archivedBy;
+
+  ProjectHistoryItem({
+    required this.id,
+    required this.title,
+    required this.completedAt,
+    required this.stage,
+    required this.dealValue,
+    required this.summary,
+    required this.lastPromise,
+    required this.nextAction,
+    this.requirements = const [],
+    this.painPoints = const [],
+    this.archivedBy,
+  });
+
+  factory ProjectHistoryItem.fromJson(Map<String, dynamic> j) {
+    List<String> toList(dynamic v) =>
+        v is List ? v.map((e) => e.toString()).toList() : const [];
+    return ProjectHistoryItem(
+      id: j['id']?.toString() ?? '',
+      title: j['title']?.toString() ?? 'Archived Project',
+      completedAt: j['completed_at']?.toString() ?? '',
+      stage: j['stage']?.toString() ?? 'Won',
+      dealValue: double.tryParse(j['deal_value']?.toString() ?? '0') ?? 0,
+      summary: j['summary']?.toString() ?? '',
+      lastPromise: j['last_promise']?.toString() ?? '',
+      nextAction: j['next_action']?.toString() ?? '',
+      requirements: toList(j['requirements']),
+      painPoints: toList(j['pain_points']),
+      archivedBy: j['archived_by']?.toString(),
+    );
+  }
+}
+
 class LeadModel {
   final String id;
   final String leadCode;
@@ -59,8 +165,11 @@ class LeadModel {
   final String name;
   final String stage;
   final double dealValue;
+  final double? previousDealValue;
   final String? ownerId;
   final String? ownerName;
+  final String? currentProjectTitle;
+  final List<ProjectHistoryItem> projectHistory;
   final String? lastSummary;
   final String? lastPromise;
   final String? sentiment;
@@ -82,8 +191,11 @@ class LeadModel {
     required this.name,
     required this.stage,
     required this.dealValue,
+    this.previousDealValue,
     this.ownerId,
     this.ownerName,
+    this.currentProjectTitle,
+    this.projectHistory = const [],
     this.lastSummary,
     this.lastPromise,
     this.sentiment,
@@ -105,6 +217,14 @@ class LeadModel {
       return const [];
     }
 
+    final rawHistory = j['project_history'];
+    final history = rawHistory is List
+        ? rawHistory
+            .whereType<Map>()
+            .map((e) => ProjectHistoryItem.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+        : const <ProjectHistoryItem>[];
+
     return LeadModel(
       id: j['id']?.toString() ?? '',
       leadCode: j['lead_code']?.toString() ?? 'LD-0000',
@@ -112,8 +232,13 @@ class LeadModel {
       name: j['name']?.toString() ?? 'Unknown Caller',
       stage: j['stage']?.toString() ?? 'New',
       dealValue: double.tryParse(j['deal_value']?.toString() ?? '0') ?? 0,
+      previousDealValue: j['previous_deal_value'] != null
+          ? double.tryParse(j['previous_deal_value'].toString())
+          : null,
       ownerId: j['owner_id']?.toString(),
       ownerName: j['owner_name']?.toString(),
+      currentProjectTitle: j['current_project_title']?.toString(),
+      projectHistory: history,
       lastSummary: j['last_summary']?.toString(),
       lastPromise: j['last_promise']?.toString(),
       sentiment: j['sentiment']?.toString(),
@@ -143,6 +268,7 @@ class LeadModel {
 class CallLogModel {
   final String id;
   final String leadId;
+  final String? projectId;
   final String source;
   final String direction;
   final int durationSeconds;
@@ -159,6 +285,7 @@ class CallLogModel {
   CallLogModel({
     required this.id,
     required this.leadId,
+    this.projectId,
     required this.source,
     required this.direction,
     required this.durationSeconds,
@@ -176,6 +303,7 @@ class CallLogModel {
   factory CallLogModel.fromJson(Map<String, dynamic> j) => CallLogModel(
         id: j['id']?.toString() ?? '',
         leadId: j['lead_id']?.toString() ?? '',
+        projectId: j['project_id']?.toString(),
         source: j['source']?.toString() ?? 'sim_call',
         direction: j['direction']?.toString() ?? 'incoming',
         durationSeconds:
