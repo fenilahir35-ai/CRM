@@ -1951,13 +1951,14 @@ app.get('/api/dashboard/stats', authRequired, async (req, res) => {
         SELECT
           u.id,
           u.name,
+          u.email,
           u.role,
           count(DISTINCT l.id) FILTER (WHERE l.is_personal_or_spam = false)::int AS leads_owned,
           COALESCE(sum(l.deal_value) FILTER (WHERE l.is_personal_or_spam = false AND l.stage <> 'Lost'), 0)::numeric AS pipeline_value,
           (SELECT count(*)::int FROM call_logs cl WHERE cl.user_id = u.id AND cl.created_at >= date_trunc('day', now())) AS calls_today
         FROM users u
         LEFT JOIN leads l ON l.owner_id = u.id
-        GROUP BY u.id, u.name, u.role
+        GROUP BY u.id, u.name, u.email, u.role
         ORDER BY calls_today DESC, leads_owned DESC
       `);
       staffStats = staffRes.rows;
